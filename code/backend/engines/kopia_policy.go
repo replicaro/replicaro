@@ -191,6 +191,14 @@ type kopiaRepositoryStatus struct {
 		Description             string `json:"description"`
 		EnableActions           bool   `json:"enableActions"`
 		FormatBlobCacheDuration int64  `json:"formatBlobCacheDuration"`
+		// Native `repository throttle set` (run when a vault's bandwidth
+		// limit is saved) writes throttlingLimits into repository.config,
+		// and Kopia prints it here from then on; clearing both limits leaves
+		// an empty object. The field is accepted so this decode keeps working
+		// after a save, but it is never read: Kopia enforces the limit, and
+		// Replicaro only passes the saved value to Kopia. Every other field
+		// stays strict.
+		ThrottlingLimits json.RawMessage `json:"throttlingLimits"`
 	} `json:"clientOptions"`
 	Storage       json.RawMessage `json:"storage"`
 	Volume        json.RawMessage `json:"volume"`

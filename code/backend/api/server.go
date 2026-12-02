@@ -12,6 +12,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"runtime"
 	"slices"
 	"sort"
@@ -83,6 +84,25 @@ const exceededProfileSizeWarning = "Replicaro cannot safely support the number o
 
 var projectRepositoryProfileSize = profilesync.ProjectRepositoryProfileSize
 var readVaultSizeStatus = vaultstatistics.StatusWithReader
+
+// dashboardStats is the answer of /api/dashboard and
+// /api/dashboard/issues/review: the saved figures, plus whether a size refresh
+// of any vault is running or waiting. That last value lives only in the Vault
+// Size coordinator's memory, so it is added here rather than in
+// database.GetDashboardStats (database can't import vaultstatistics). Fill it
+// with vaultstatistics.AnyRefreshActive(db) on the writer handle, never readDB;
+// see that function for why.
+type dashboardStats struct {
+	models.DashboardStats
+	VaultSizeRefreshing bool `json:"vaultSizeRefreshing"`
+}
+
+// dashboardSearch reads the dashboard feeds' search: the text in "search" and
+// the operation kinds in repeated "kind" parameters. The database layer trims
+// and validates them.
+func dashboardSearch(query url.Values) database.DashboardSearch {
+	return database.DashboardSearch{Text: query.Get("search"), Kinds: query["kind"]}
+}
 
 func projectedProfileSizeWarning(db *sql.DB, affected map[string]bool) string {
 	ids := make([]string, 0, len(affected))
@@ -626,14 +646,17 @@ func handlerForExecutionInstanceWithReader(
 		}
 
 		updateTrayFromDashboard(notices, stats)
-		writeJSON(w, stats)
+		// The figures above come from the read pool; the refresh state comes
+		// from the coordinator, which is keyed by the writer handle.
+		writeJSON(w, dashboardStats{DashboardStats: stats, VaultSizeRefreshing: vaultstatistics.AnyRefreshActive(db)})
 	})
 
 	handle(mux, "/api/dashboard/issues", func(w http.ResponseWriter, r *http.Request) {
-		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-		issues, err := database.ListDashboardIssues(readDB, limit, r.URL.Query().Get("cursor"))
+		query := r.URL.Query()
+		limit, _ := strconv.Atoi(query.Get("limit"))
+		issues, err := database.SearchDashboardIssues(readDB, dashboardSearch(query), limit, query.Get("cursor"))
 		if err != nil {
-			if errors.Is(err, database.ErrInvalidDashboardIssueCursor) {
+			if errors.Is(err, database.ErrInvalidDashboardIssueCursor) || errors.Is(err, database.ErrInvalidDashboardSearch) {
 				writeError(w, http.StatusBadRequest, err)
 			} else {
 				writeError(w, http.StatusInternalServerError, err)
@@ -646,9 +669,10 @@ func handlerForExecutionInstanceWithReader(
 	handle(mux, "/api/dashboard/timeline", func(w http.ResponseWriter, r *http.Request) {
 		query := r.URL.Query()
 		limit, _ := strconv.Atoi(query.Get("limit"))
-		timeline, err := database.ListDashboardTimeline(readDB, query.Get("filter"), limit, query.Get("cursor"))
+		timeline, err := database.SearchDashboardTimeline(readDB, query.Get("filter"), dashboardSearch(query), limit, query.Get("cursor"))
 		if err != nil {
-			if errors.Is(err, database.ErrInvalidDashboardTimelineFilter) || errors.Is(err, database.ErrInvalidDashboardTimelineCursor) {
+			if errors.Is(err, database.ErrInvalidDashboardTimelineFilter) || errors.Is(err, database.ErrInvalidDashboardTimelineCursor) ||
+				errors.Is(err, database.ErrInvalidDashboardSearch) {
 				writeError(w, http.StatusBadRequest, err)
 			} else {
 				writeError(w, http.StatusInternalServerError, err)
@@ -672,7 +696,9 @@ func handlerForExecutionInstanceWithReader(
 			writeError(w, http.StatusInternalServerError, err)
 			return
 		}
-		writeJSON(w, stats)
+		// The page replaces its dashboard figures with this answer, so it
+		// carries the refresh state too.
+		writeJSON(w, dashboardStats{DashboardStats: stats, VaultSizeRefreshing: vaultstatistics.AnyRefreshActive(db)})
 	})
 
 	handle(mux, "/api/dashboard/activity", func(w http.ResponseWriter, r *http.Request) {
@@ -857,7 +883,7 @@ func handlerForExecutionInstanceWithReader(
 			operation, err := database.GetOperation(readDB, operationID)
 			if err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
-					writeError(w, http.StatusNotFound, err)
+					writeError(w, http.StatusNotFound, errors.New("operation not found"))
 				} else {
 					writeError(w, http.StatusInternalServerError, err)
 				}
@@ -1148,7 +1174,9 @@ func handlerForExecutionInstanceWithReader(
 				"options": repoModel.ConnectorOptions, "profile_uuid": repoModel.ProfileUUID,
 				"name": repoModel.Name, "description": repoModel.Description,
 				"checkSchedule": repoModel.CheckSchedule, "maintenanceSchedule": repoModel.MaintenanceSchedule,
-				"concurrencyMode": repoModel.ConcurrencyMode,
+				"concurrencyMode":             repoModel.ConcurrencyMode,
+				"uploadLimitBytesPerSecond":   repoModel.UploadLimitBytesPerSecond,
+				"downloadLimitBytesPerSecond": repoModel.DownloadLimitBytesPerSecond,
 			}
 			if repoModel.RcloneRemote != nil {
 				// Like every storage type, options holds all saved settings,

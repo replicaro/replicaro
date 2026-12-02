@@ -4,17 +4,154 @@ import (
 	"context"
 	"database/sql"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/local/replicaro/models"
 )
 
 const dashboardIssuesReviewedAtKey = "dashboardIssuesReviewedAt"
 
-var ErrInvalidDashboardIssueCursor = errors.New("invalid dashboard issue cursor")
+var (
+	ErrInvalidDashboardIssueCursor = errors.New("invalid dashboard issue cursor")
+	ErrInvalidDashboardSearch      = errors.New("invalid dashboard search")
+)
+
+// DashboardSearch narrows a dashboard feed (a timeline tab or Issues) to the
+// entries that match. Text is matched as File History search matches (case
+// and accents ignored, * and ? as wildcards) against an operation's stored
+// title, the name of the vault its repository_id points to and its engine,
+// and against a log entry's message. Kinds are operation kinds: an operation
+// of one of them matches whatever its title, vault name and engine.
+//
+// The kinds are chosen by the page, not derived here from Text. Users search
+// for the job type by the word they see ("Integrity check", "Space
+// reclamation", or the same in their language), and that word is a translated
+// label that appears nowhere in the database: stored titles say "Check:" or
+// "Maintenance:" in English. Only the page knows the labels of the language
+// it shows, so it sends the kinds whose label matches the text.
+//
+// A search needs text. The kinds are only the page's reading of that text
+// (the job types whose label matches it), so without text they stand for
+// nothing: an empty or blank Text is no search at all, whatever Kinds came
+// with it, and the feed is exactly the unsearched one. That also means the
+// queries never see an empty pattern, which would have to be kept from
+// matching the empty engine of a job deletion or an empty log message.
+type DashboardSearch struct {
+	Text  string
+	Kinds []string
+}
+
+// MaxDashboardSearchTextLength bounds the search text, in characters. It is
+// far above anything a title or vault name needs and only stops a request
+// from making every row fold and compare an arbitrarily long pattern.
+const MaxDashboardSearchTextLength = 200
+
+// A search may name at most maxDashboardSearchKinds kinds of at most
+// maxDashboardSearchKindLength bytes each. The page sends about ten short
+// ones; the bounds only keep a request small.
+//
+// There is deliberately no list of known kinds here. The kinds are matched
+// against the stored kind column, so a name that no operation has simply
+// matches nothing. A list here would have to be kept in step with the page's,
+// and a kind the page learns before the server does would turn every search
+// whose text matches that kind's label into a refused request.
+const (
+	maxDashboardSearchKinds      = 32
+	maxDashboardSearchKindLength = 64
+)
+
+// dashboardSearchQuery is a validated DashboardSearch in the form the feed
+// queries bind: active is 0 for no search, pattern is the folded LIKE
+// pattern of the text and kinds is a JSON array for json_each. Every value is
+// bound as a parameter, never written into SQL.
+type dashboardSearchQuery struct {
+	active  int
+	pattern string
+	kinds   string
+}
+
+func newDashboardSearchQuery(search DashboardSearch) (dashboardSearchQuery, error) {
+	text := strings.TrimSpace(search.Text)
+	// SQLite's LIKE stops reading its pattern at a NUL, so a NUL would cut the
+	// search short ("abc\x00" would match anything ending in "abc", and "\x00"
+	// everything). No title, name or message is searched for with one.
+	if utf8.RuneCountInString(text) > MaxDashboardSearchTextLength || strings.ContainsRune(text, 0) ||
+		len(search.Kinds) > maxDashboardSearchKinds {
+		return dashboardSearchQuery{}, ErrInvalidDashboardSearch
+	}
+	for _, kind := range search.Kinds {
+		if len(kind) > maxDashboardSearchKindLength {
+			return dashboardSearchQuery{}, ErrInvalidDashboardSearch
+		}
+	}
+	query := dashboardSearchQuery{kinds: "[]"}
+	if text == "" {
+		return query, nil
+	}
+	kinds, err := json.Marshal(append([]string{}, search.Kinds...))
+	if err != nil {
+		return dashboardSearchQuery{}, err
+	}
+	query.active = 1
+	query.kinds = string(kinds)
+	// The timeline search follows File History search on purpose, so the two
+	// searches of the app behave alike: the same folding (case and accents are
+	// ignored) and the same wildcards, * for any run of characters and ? for
+	// exactly one, while %, _ and \ match only themselves. The page matches
+	// the job-type labels by the same rule (searchForText in Overview.tsx);
+	// change both together, or a text would find a job type by its label in
+	// one half and not in the other.
+	query.pattern = searchLikePattern(foldMetadataSearchText(text))
+	return query, nil
+}
+
+// dashboardOperationSearchSQL is the condition that a row of operations
+// matches the search; it takes dashboardSearchQuery.operationArgs. A row whose
+// repository_id names no vault (none, or one since removed) has no vault name
+// to match.
+const dashboardOperationSearchSQL = `(? = 0
+	OR replicaro_search_fold(title) LIKE ? ESCAPE char(92)
+	OR replicaro_search_fold((SELECT name FROM repositories WHERE repositories.id = operations.repository_id)) LIKE ? ESCAPE char(92)
+	OR replicaro_search_fold(engine) LIKE ? ESCAPE char(92)
+	OR kind IN (SELECT value FROM json_each(?)))`
+
+func (query dashboardSearchQuery) operationArgs() []any {
+	return []any{query.active, query.pattern, query.pattern, query.pattern, query.kinds}
+}
+
+// dashboardLogSearchSQL is the condition that an activity_log row matches the
+// search; it takes dashboardSearchQuery.logArgs. A log entry has no kind, so
+// only its message can match.
+const dashboardLogSearchSQL = `(? = 0
+	OR replicaro_search_fold(message) LIKE ? ESCAPE char(92))`
+
+func (query dashboardSearchQuery) logArgs() []any {
+	return []any{query.active, query.pattern}
+}
+
+// matchesStuckKopiaPolicy reports whether a stuck Kopia policy matches the
+// search. That issue is a current condition, not a stored row, so the feed
+// query can't filter it and it is filtered here. Its title is the vault's
+// name and its engine is always Kopia (the page says "A Kopia process for
+// this vault is stuck"); it has no operation kind. The comparison is still
+// SQLite's own LIKE over replicaro_search_fold with the same pattern, the
+// expression the stored rows are matched with, so the two can't come to
+// disagree about case, accents or wildcards. Keep it in SQL for that reason.
+func (query dashboardSearchQuery) matchesStuckKopiaPolicy(db queryer, policy StuckKopiaPolicy) (bool, error) {
+	if query.active == 0 {
+		return true, nil
+	}
+	var matches bool
+	err := db.QueryRow(`SELECT replicaro_search_fold(?) LIKE ? ESCAPE char(92) OR replicaro_search_fold(?) LIKE ? ESCAPE char(92)`,
+		policy.Name, query.pattern, "kopia", query.pattern).Scan(&matches)
+	return matches, err
+}
 
 func GetDashboardStats(db *sql.DB) (models.DashboardStats, error) {
 	stats := models.DashboardStats{}
@@ -116,6 +253,17 @@ func GetDashboardStats(db *sql.DB) (models.DashboardStats, error) {
 // rest. A log entry's missing (NULL) timestamp or message is returned as an
 // empty string.
 func ListDashboardIssues(db *sql.DB, limit int, cursor string) (models.DashboardIssues, error) {
+	return SearchDashboardIssues(db, DashboardSearch{}, limit, cursor)
+}
+
+// SearchDashboardIssues is ListDashboardIssues narrowed to the issues that
+// match search. The search only removes rows; order and cursors are those of
+// the unsearched feed, so a later page continues where the last one ended.
+func SearchDashboardIssues(db *sql.DB, search DashboardSearch, limit int, cursor string) (models.DashboardIssues, error) {
+	searchQuery, err := newDashboardSearchQuery(search)
+	if err != nil {
+		return models.DashboardIssues{}, err
+	}
 	if limit <= 0 {
 		limit = 10
 	}
@@ -146,6 +294,13 @@ func ListDashboardIssues(db *sql.DB, limit int, cursor string) (models.Dashboard
 			return models.DashboardIssues{}, err
 		}
 		for _, policy := range stuck {
+			matches, err := searchQuery.matchesStuckKopiaPolicy(db, policy)
+			if err != nil {
+				return models.DashboardIssues{}, err
+			}
+			if !matches {
+				continue
+			}
 			current = append(current, models.DashboardIssue{
 				ID: "kopia-policy-stuck-" + policy.RepositoryID, Timestamp: formatSortableTimestamp(policy.StuckAt),
 				Kind: models.DashboardIssueKopiaPolicyStuck, IsNew: issueNewSince(policy.StuckAt, reviewedAt),
@@ -172,6 +327,7 @@ func ListDashboardIssues(db *sql.DB, limit int, cursor string) (models.Dashboard
 				1 AS output_available
 			FROM operations
 			WHERE status IN ('failed', 'interrupted', 'partial', 'completed_with_issues', 'reconnect_required')
+				AND `+dashboardOperationSearchSQL+`
 
 			UNION ALL
 
@@ -191,6 +347,7 @@ func ListDashboardIssues(db *sql.DB, limit int, cursor string) (models.Dashboard
 				0 AS output_available
 			FROM activity_log
 			WHERE level IN ('ERROR', 'WARN')
+				AND `+dashboardLogSearchSQL+`
 		),
 		ordered_issues AS (
 			SELECT issue_rows.*, `+dashboardSortKeyColumns+`
@@ -206,9 +363,12 @@ func ListDashboardIssues(db *sql.DB, limit int, cursor string) (models.Dashboard
 				sort_nanos < ? OR (sort_nanos = ? AND id < ?)
 			)))
 		ORDER BY sort_seconds DESC, sort_nanos DESC, id DESC
-		LIMIT ?`, reviewedAt, reviewedAt, reviewedAt,
-		reviewedAt, reviewedAt, reviewedAt,
-		beforeID, beforeSeconds, beforeSeconds, beforeNanos, beforeNanos, beforeID, limit+1)
+		LIMIT ?`, slices.Concat(
+		[]any{reviewedAt, reviewedAt, reviewedAt},
+		searchQuery.operationArgs(),
+		[]any{reviewedAt, reviewedAt, reviewedAt},
+		searchQuery.logArgs(),
+		[]any{beforeID, beforeSeconds, beforeSeconds, beforeNanos, beforeNanos, beforeID, limit + 1})...)
 	if err != nil {
 		return models.DashboardIssues{}, err
 	}

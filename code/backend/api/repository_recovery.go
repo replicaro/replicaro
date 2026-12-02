@@ -415,14 +415,19 @@ type ExistingVaultUpdateReview struct {
 	CheckSchedule       string `json:"checkSchedule"`
 	MaintenanceSchedule string `json:"maintenanceSchedule"`
 	ConcurrencyMode     string `json:"concurrencyMode"`
-	IsVaultOwner        bool   `json:"isVaultOwner"`
+	// The saved bandwidth limits in bytes per second, 0 for none.
+	UploadLimitBytesPerSecond   int64 `json:"uploadLimitBytesPerSecond"`
+	DownloadLimitBytesPerSecond int64 `json:"downloadLimitBytesPerSecond"`
+	IsVaultOwner                bool  `json:"isVaultOwner"`
 }
 
 func existingVaultUpdateReview(repo models.Repository) ExistingVaultUpdateReview {
 	return ExistingVaultUpdateReview{
 		ID: repo.ID, Name: repo.Name, Location: repo.Location, Description: repo.Description,
 		CheckSchedule: repo.CheckSchedule, MaintenanceSchedule: repo.MaintenanceSchedule,
-		ConcurrencyMode: repo.ConcurrencyMode, IsVaultOwner: repo.IsVaultOwner,
+		ConcurrencyMode:           repo.ConcurrencyMode,
+		UploadLimitBytesPerSecond: repo.UploadLimitBytesPerSecond, DownloadLimitBytesPerSecond: repo.DownloadLimitBytesPerSecond,
+		IsVaultOwner: repo.IsVaultOwner,
 	}
 }
 
@@ -616,6 +621,11 @@ type ConnectExistingVaultRequest struct {
 	OwnerAction               string                           `json:"ownerAction,omitempty"`
 	UpdateExistingVault       bool                             `json:"updateExistingVault,omitempty"`
 	UpdateExistingVaultReview *ExistingVaultUpdateConfirmation `json:"updateExistingVaultReview,omitempty"`
+	// The bandwidth limits in whole bytes per second, 0 or left out for none.
+	// Left out of the selection digest when 0, so a retry of a connection
+	// prepared without them still matches.
+	UploadLimitBytesPerSecond   int64 `json:"uploadLimitBytesPerSecond,omitempty"`
+	DownloadLimitBytesPerSecond int64 `json:"downloadLimitBytesPerSecond,omitempty"`
 }
 
 // ExistingVaultUpdateConfirmation is the non-secret state the user reviewed.
@@ -632,6 +642,9 @@ type ExistingVaultUpdateConfirmation struct {
 	CheckSchedule       string `json:"checkSchedule"`
 	MaintenanceSchedule string `json:"maintenanceSchedule"`
 	ConcurrencyMode     string `json:"concurrencyMode"`
+	// The bandwidth limits the user reviewed, as sent with the request.
+	UploadLimitBytesPerSecond   int64 `json:"uploadLimitBytesPerSecond,omitempty"`
+	DownloadLimitBytesPerSecond int64 `json:"downloadLimitBytesPerSecond,omitempty"`
 }
 
 func expectedExistingVaultUpdateConfirmation(preview ExistingVaultPreview, candidateLocation string, req ConnectExistingVaultRequest) (ExistingVaultUpdateConfirmation, error) {
@@ -647,7 +660,8 @@ func expectedExistingVaultUpdateConfirmation(preview ExistingVaultPreview, candi
 		PreviousLocation: preview.ExistingRepository.Location, Location: candidateLocation,
 		Name: strings.TrimSpace(req.Name), Description: strings.TrimSpace(req.Description),
 		CheckSchedule: req.CheckSchedule, MaintenanceSchedule: req.MaintenanceSchedule,
-		ConcurrencyMode: concurrencyMode,
+		ConcurrencyMode:           concurrencyMode,
+		UploadLimitBytesPerSecond: req.UploadLimitBytesPerSecond, DownloadLimitBytesPerSecond: req.DownloadLimitBytesPerSecond,
 	}, nil
 }
 
@@ -847,12 +861,15 @@ func prepareConnectionProfile(preview ExistingVaultPreview, repo models.Reposito
 		if preview.Profile == nil || preview.Profile.Attachment.ClientUUID != clientUUID {
 			return connectionProfileTransition{}, fmt.Errorf("reconnect requires this computer's selected profile")
 		}
-		if preview.Profile.VaultPreferences.ConcurrencyMode == repo.ConcurrencyMode {
+		uploadLimit, downloadLimit := preview.Profile.VaultPreferences.BandwidthLimits()
+		if preview.Profile.VaultPreferences.ConcurrencyMode == repo.ConcurrencyMode &&
+			uploadLimit == repo.UploadLimitBytesPerSecond && downloadLimit == repo.DownloadLimitBytesPerSecond {
 			return connectionProfileTransition{Profile: preview.Profile}, nil
 		}
 		profile := *preview.Profile
 		profile.Revision++
 		profile.VaultPreferences.ConcurrencyMode = repo.ConcurrencyMode
+		profile.VaultPreferences.SetBandwidthLimits(repo.UploadLimitBytesPerSecond, repo.DownloadLimitBytesPerSecond)
 		profile.UpdatedAt = now.UTC()
 		if err := profile.Validate(); err != nil {
 			return connectionProfileTransition{}, err
@@ -871,6 +888,7 @@ func prepareConnectionProfile(preview ExistingVaultPreview, repo models.Reposito
 		profile.Attachment.AttachedAt = now.UTC()
 		profile.Attachment.Display = display
 		profile.VaultPreferences.ConcurrencyMode = repo.ConcurrencyMode
+		profile.VaultPreferences.SetBandwidthLimits(repo.UploadLimitBytesPerSecond, repo.DownloadLimitBytesPerSecond)
 		profile.UpdatedAt = now.UTC()
 		if err := profile.Validate(); err != nil {
 			return connectionProfileTransition{}, err
@@ -958,6 +976,8 @@ func applyReviewedConnectionVaultFields(repo *models.Repository, req ConnectExis
 	repo.CheckSchedule = req.CheckSchedule
 	repo.MaintenanceSchedule = req.MaintenanceSchedule
 	repo.ConcurrencyMode = req.ConcurrencyMode
+	repo.UploadLimitBytesPerSecond = req.UploadLimitBytesPerSecond
+	repo.DownloadLimitBytesPerSecond = req.DownloadLimitBytesPerSecond
 	repo.ColdStorage = req.ColdStorage
 	repo.ArchiveWriteClass = req.ArchiveWriteClass
 	if repo.ColdStorage {
@@ -982,6 +1002,11 @@ type connectionIntentRepository struct {
 	ClientUUID                         string
 	IsVaultOwner                       bool
 	CreatedAt                          time.Time
+	// Left out of the stored payload when there is no limit, so the payload
+	// of a connection without limits is exactly what it was before limits
+	// existed. database.reservedConnectionRepository reads the same names.
+	UploadLimitBytesPerSecond   int64 `json:",omitempty"`
+	DownloadLimitBytesPerSecond int64 `json:",omitempty"`
 }
 
 type connectionIntentExistingRepository struct {
@@ -1604,6 +1629,7 @@ func safeConnectionRepository(repo models.Repository) connectionIntentRepository
 	return connectionIntentRepository{ID: repo.ID, Name: repo.Name, Engine: repo.Engine,
 		Description: repo.Description, CheckSchedule: repo.CheckSchedule,
 		MaintenanceSchedule: repo.MaintenanceSchedule, ConcurrencyMode: repo.ConcurrencyMode, AutoUnlock: repo.AutoUnlock,
+		UploadLimitBytesPerSecond: repo.UploadLimitBytesPerSecond, DownloadLimitBytesPerSecond: repo.DownloadLimitBytesPerSecond,
 		ObjectLock:  repo.ObjectLock,
 		ColdStorage: repo.ColdStorage, ArchiveWriteClass: repo.ArchiveWriteClass, CreatedAt: repo.CreatedAt,
 		StorageIdentityVersion: repo.StorageIdentityVersion,
@@ -1617,6 +1643,7 @@ func (value connectionIntentRepository) repository(storage ExistingVaultStorage)
 	return models.Repository{ID: value.ID, Name: value.Name, Engine: value.Engine, Connector: storage.Connector,
 		Location: storage.Location, Description: value.Description, CheckSchedule: value.CheckSchedule,
 		MaintenanceSchedule: value.MaintenanceSchedule, ConcurrencyMode: value.ConcurrencyMode, AutoUnlock: value.AutoUnlock,
+		UploadLimitBytesPerSecond: value.UploadLimitBytesPerSecond, DownloadLimitBytesPerSecond: value.DownloadLimitBytesPerSecond,
 		ObjectLock:  value.ObjectLock,
 		ColdStorage: value.ColdStorage, ArchiveWriteClass: value.ArchiveWriteClass, CreatedAt: value.CreatedAt,
 		StorageIdentityVersion: value.StorageIdentityVersion,
@@ -2644,6 +2671,10 @@ func handleExistingVaultConnect(db *sql.DB, auth *rcloneAuthStore) http.HandlerF
 			badRequest(w, err.Error())
 			return
 		}
+		if err := validateRequestedBandwidthLimits(req.UploadLimitBytesPerSecond, req.DownloadLimitBytesPerSecond); err != nil {
+			badRequest(w, err.Error())
+			return
+		}
 		req.Name = strings.TrimSpace(req.Name)
 		if strings.TrimSpace(req.IntentID) == "" {
 			if err := database.ValidateRepositoryName(req.Name); err != nil {
@@ -2909,6 +2940,8 @@ func handleExistingVaultConnect(db *sql.DB, auth *rcloneAuthStore) http.HandlerF
 			repo.CheckSchedule = saved.CheckSchedule
 			repo.MaintenanceSchedule = saved.MaintenanceSchedule
 			repo.ConcurrencyMode = saved.ConcurrencyMode
+			repo.UploadLimitBytesPerSecond = saved.UploadLimitBytesPerSecond
+			repo.DownloadLimitBytesPerSecond = saved.DownloadLimitBytesPerSecond
 			repo.ObjectLock = saved.ObjectLock
 		}
 		if repo.ID != initialVaultUUID {

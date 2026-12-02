@@ -403,7 +403,7 @@ func prepareResticWebDAVStorage(
 		ctx, binary,
 		[]string{"obscure", "-", "--config", config, "--cache-dir", cache,
 			"--temp-dir", temporary, "--log-level", "ERROR"},
-		nil, password+"\n", time.Minute, RcloneComponentID,
+		nil, password+"\n", 2*time.Minute, RcloneComponentID,
 	)
 	if err != nil {
 		// The runner keeps rclone's output private, so the cause carries no

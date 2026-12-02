@@ -3,6 +3,7 @@ package database
 import (
 	"database/sql"
 	"errors"
+	"slices"
 	"strconv"
 
 	"github.com/local/replicaro/models"
@@ -42,9 +43,21 @@ var dashboardTimelineFilters = map[string]dashboardTimelineFilter{
 // failing or hiding the tab. A log entry's missing (NULL) timestamp, level or
 // message is returned as an empty string.
 func ListDashboardTimeline(db *sql.DB, filter string, limit int, cursor string) (models.DashboardTimeline, error) {
+	return SearchDashboardTimeline(db, filter, DashboardSearch{}, limit, cursor)
+}
+
+// SearchDashboardTimeline is ListDashboardTimeline narrowed to the entries
+// that match search, within the tab's own selection. The search only removes
+// rows; order and cursors are those of the unsearched tab, so a later page
+// continues where the last one ended.
+func SearchDashboardTimeline(db *sql.DB, filter string, search DashboardSearch, limit int, cursor string) (models.DashboardTimeline, error) {
 	selected, ok := dashboardTimelineFilters[filter]
 	if !ok {
 		return models.DashboardTimeline{}, ErrInvalidDashboardTimelineFilter
+	}
+	searchQuery, err := newDashboardSearchQuery(search)
+	if err != nil {
+		return models.DashboardTimeline{}, err
 	}
 	if limit <= 0 || limit > 200 {
 		limit = 200
@@ -64,6 +77,7 @@ func ListDashboardTimeline(db *sql.DB, filter string, limit int, cursor string) 
 			WHERE status NOT IN ('queued', 'running')
 				AND (? = '' OR kind = ?)
 				AND (? = 0 OR kind NOT IN ('backup', 'restore', 'check', 'maintenance'))
+				AND `+dashboardOperationSearchSQL+`
 
 			UNION ALL
 
@@ -71,6 +85,7 @@ func ListDashboardTimeline(db *sql.DB, filter string, limit int, cursor string) 
 				'log-' || printf('%020d', id) AS sort_id, timestamp
 			FROM activity_log
 			WHERE ? = 1 AND (level IS NULL OR level <> 'SUPPORT')
+				AND `+dashboardLogSearchSQL+`
 		),
 		ordered_rows AS (
 			SELECT timeline_rows.*, `+dashboardSortKeyColumns+`
@@ -84,9 +99,12 @@ func ListDashboardTimeline(db *sql.DB, filter string, limit int, cursor string) 
 				sort_nanos < ? OR (sort_nanos = ? AND sort_id < ?)
 			)))
 		ORDER BY sort_seconds DESC, sort_nanos DESC, sort_id DESC
-		LIMIT ?`,
-		selected.Kind, selected.Kind, selected.OtherKinds, selected.Logs,
-		beforeKey, beforeSeconds, beforeSeconds, beforeNanos, beforeNanos, beforeKey, limit+1)
+		LIMIT ?`, slices.Concat(
+		[]any{selected.Kind, selected.Kind, selected.OtherKinds},
+		searchQuery.operationArgs(),
+		[]any{selected.Logs},
+		searchQuery.logArgs(),
+		[]any{beforeKey, beforeSeconds, beforeSeconds, beforeNanos, beforeNanos, beforeKey, limit + 1})...)
 	if err != nil {
 		return models.DashboardTimeline{}, err
 	}

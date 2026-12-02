@@ -30,10 +30,12 @@ const (
 	// measurementTimeLimit bounds one rclone size run. rclone has to list
 	// every file in the vault, so the time depends on the number of files and
 	// the storage's latency, not on terabytes: a large Kopia vault on a NAS
-	// has hundreds of thousands of pack files and can take hours. The UI text
-	// ui.protect.vaultSizeFailure.timedOut names this duration; change both
-	// together.
-	measurementTimeLimit = 24 * time.Hour
+	// has hundreds of thousands of pack files and can take hours. The limit
+	// is generous for that reason; the cost is that a run that hangs holds
+	// the one measurement slot shared by every vault (coordinator.slot) until
+	// the limit ends it. The UI text ui.protect.vaultSizeFailure.timedOut
+	// names this duration; change both together.
+	measurementTimeLimit = 48 * time.Hour
 )
 
 // Failure codes the status reports after a refresh fails. Each one names the
@@ -117,7 +119,7 @@ type coordinator struct {
 	failures map[string]string
 	// slot lets one measurement run at a time across all vaults; the others
 	// stay pending until it is free. Vault Size doesn't take a backup slot,
-	// so this is its only concurrency limit. One slow vault (up to the 24-hour
+	// so this is its only concurrency limit. One slow vault (up to the 48-hour
 	// time limit) holds up the others; that is accepted to keep listings from
 	// piling up on the same disks and network.
 	slot chan struct{}
@@ -197,6 +199,29 @@ func StatusWithReader(coordinatorDB, readDB *sql.DB, repositoryID string) (model
 	return models.VaultSizeStatus{VaultSizeBytes: repo.VaultSizeBytes, VaultSizeMeasuredAt: repo.VaultSizeMeasuredAt,
 		VaultSizeDirty: repo.VaultSizeDirty, Fresh: database.RepositoryVaultSizeFresh(repo, now()),
 		Running: running, Pending: pending, Paused: paused && (running || pending), Failure: failure}, nil
+}
+
+// AnyRefreshActive reports whether a size refresh of any vault is running or
+// waiting to run (paused is only ever set together with one of the two). It
+// reads the coordinator's in-memory state and nothing else, so the dashboard
+// can ask on every reload without a query, a native command or a network
+// request.
+//
+// db must be the writer handle that Prepare is given: coordinators are keyed
+// by *sql.DB, and the read pool has none, so asking with it would always
+// answer false. Unlike coordinatorFor, an unknown handle doesn't create a
+// coordinator here.
+func AnyRefreshActive(db *sql.DB) bool {
+	coordinators.Lock()
+	c := coordinators.values[db]
+	coordinators.Unlock()
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	// Entries are deleted when a refresh ends, never set to false.
+	return len(c.running) > 0 || len(c.pending) > 0
 }
 
 func Prepare(db *sql.DB, repositoryID string, force bool) (models.VaultSizeStatus, error) {
@@ -292,7 +317,7 @@ func (c *coordinator) run(db *sql.DB, repo models.Repository) {
 // Instead the measurement checks the vault's saved settings every few seconds
 // and stops when they change or the vault is gone, and the result is saved
 // only if the settings still match in the same UPDATE. Without that check a
-// removed vault could be listed for up to 24 hours, holding up every other
+// removed vault could be listed for up to 48 hours, holding up every other
 // vault's refresh.
 func (c *coordinator) attempt(db *sql.DB, repo models.Repository) (yielded bool, err error) {
 	workContext, unlock, lockErr := vaultlock.AcquireLowPrioritySharedContext(
@@ -481,7 +506,7 @@ func measure(prepareContext, sizeContext context.Context, repo models.Repository
 			continue
 		}
 		obscuredOutput, obscureErr := runRclone(ctx, binary,
-			[]string{"obscure", "-", "--config", configPath}, nil, raw+"\n", time.Minute, "rclone")
+			[]string{"obscure", "-", "--config", configPath}, nil, raw+"\n", 2*time.Minute, "rclone")
 		if obscureErr != nil {
 			return 0, failAt(FailurePreparation, fmt.Errorf("prepare connector credential"))
 		}

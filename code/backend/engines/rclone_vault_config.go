@@ -379,7 +379,7 @@ func newTemporaryRcloneConfig(
 		ctx, binary,
 		[]string{"config", "touch", "--config", config, "--cache-dir", cache,
 			"--temp-dir", temporary, "--log-level", "ERROR"},
-		nil, "", time.Minute, RcloneComponentID,
+		nil, "", 2*time.Minute, RcloneComponentID,
 	); err != nil {
 		// Keep the fixed message but the cause too, so a cancelled command is
 		// still reported as interrupted rather than as a setup failure.

@@ -55,6 +55,11 @@ type RepositoryCreationIntent struct {
 	LastError              string            `json:"lastError,omitempty"`
 	CreatedAt              string            `json:"createdAt"`
 	UpdatedAt              string            `json:"updatedAt"`
+	// The bandwidth limits the new-vault form asked for, in bytes per second
+	// (0 for none). A Retry has to request the same values, and the vault row
+	// copies them, as it does the concurrency mode.
+	UploadLimitBytesPerSecond   int64 `json:"uploadLimitBytesPerSecond"`
+	DownloadLimitBytesPerSecond int64 `json:"downloadLimitBytesPerSecond"`
 }
 
 var ErrRepositoryCreationSettingsMismatch = fmt.Errorf("creation retry differs from the original reviewed vault settings")
@@ -176,7 +181,8 @@ const creationIntentColumns = `id, canonical_identity, storage_identity_version,
 	storage_identity_key, storage_identity_json, engine, connector, cold_storage, archive_write_class, location, name,
 	description, check_schedule, maintenance_schedule, concurrency_mode, object_lock_json, publication_operation_id,
 	reviewed_options_json, profile_sha256, profile_json, native_fingerprint,
-	native_operation_id, phase, last_error, created_at, updated_at, ecc_overhead_percent`
+	native_operation_id, phase, last_error, created_at, updated_at, ecc_overhead_percent,
+	upload_limit_bytes_per_second, download_limit_bytes_per_second`
 
 func scanCreationIntent(scan func(...any) error) (RepositoryCreationIntent, error) {
 	var value RepositoryCreationIntent
@@ -187,7 +193,8 @@ func scanCreationIntent(scan func(...any) error) (RepositoryCreationIntent, erro
 		&value.Description, &value.CheckSchedule, &value.MaintenanceSchedule, &value.ConcurrencyMode, &objectLockJSON,
 		&value.PublicationOperationID, &value.ReviewedOptionsJSON, &value.ProfileSHA256,
 		&value.ProfileJSON, &value.NativeFingerprint, &value.NativeOperationID,
-		&value.Phase, &value.LastError, &value.CreatedAt, &value.UpdatedAt, &value.ECCOverheadPercent)
+		&value.Phase, &value.LastError, &value.CreatedAt, &value.UpdatedAt, &value.ECCOverheadPercent,
+		&value.UploadLimitBytesPerSecond, &value.DownloadLimitBytesPerSecond)
 	if err != nil {
 		return value, err
 	}
@@ -203,6 +210,9 @@ func scanCreationIntent(scan func(...any) error) (RepositoryCreationIntent, erro
 	}
 	if !models.ValidConcurrencyMode(value.ConcurrencyMode) {
 		return value, fmt.Errorf("invalid pending creation concurrency mode")
+	}
+	if err := validateStoredBandwidthLimits(value.UploadLimitBytesPerSecond, value.DownloadLimitBytesPerSecond); err != nil {
+		return value, fmt.Errorf("invalid pending creation bandwidth limits: %w", err)
 	}
 	value.ConcurrencyMode, err = models.NormalizeConcurrencyModeForConnector(value.Connector, value.ConcurrencyMode)
 	if err != nil {
@@ -261,6 +271,9 @@ func normalizeCreation(repo models.Repository, reviewedOptions ...map[string]str
 		return normalizedCreation{}, fmt.Errorf("space reclamation schedule is incompatible with object lock duration")
 	}
 	if err := models.ValidateRequestedECCOverheadPercent(repo.Engine, repo.ECCOverheadPercent); err != nil {
+		return normalizedCreation{}, err
+	}
+	if err := validateStoredBandwidthLimits(repo.UploadLimitBytesPerSecond, repo.DownloadLimitBytesPerSecond); err != nil {
 		return normalizedCreation{}, err
 	}
 	objectLockJSON, err := encodeRepositoryObjectLock(repo)
@@ -336,14 +349,15 @@ func ReserveRepositoryCreation(db *sql.DB, repo models.Repository, reviewedOptio
 		 engine,connector,cold_storage,archive_write_class,location,name,description,
 		 check_schedule,maintenance_schedule,concurrency_mode,object_lock_json,publication_operation_id,reviewed_options_json,
 		 profile_sha256,profile_json,native_fingerprint,native_operation_id,phase,last_error,created_at,updated_at,
-		 ecc_overhead_percent)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'','','','','prepared','',?,?,?)`,
+		 ecc_overhead_percent,upload_limit_bytes_per_second,download_limit_bytes_per_second)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'','','','','prepared','',?,?,?,?,?)`,
 		id, normalized.identity, normalized.storageVersion, normalized.storageKey,
 		normalized.storageJSON, normalized.repo.Engine, normalized.repo.Connector,
 		normalized.repo.ColdStorage, normalized.repo.ArchiveWriteClass,
 		normalized.repo.Location, normalized.repo.Name, normalized.repo.Description,
 		normalized.check, normalized.maintenance, normalized.repo.ConcurrencyMode, normalized.objectLockJSON, uuid.NewString(), normalized.reviewedJSON,
-		now, now, normalized.repo.ECCOverheadPercent)
+		now, now, normalized.repo.ECCOverheadPercent,
+		normalized.repo.UploadLimitBytesPerSecond, normalized.repo.DownloadLimitBytesPerSecond)
 	if err != nil {
 		return RepositoryCreationIntent{}, err
 	}
@@ -385,6 +399,8 @@ func LoadRepositoryCreationRetry(db *sql.DB, id string, repo models.Repository, 
 		intent.ConcurrencyMode != normalized.repo.ConcurrencyMode ||
 		intent.ObjectLock != normalized.repo.ObjectLock ||
 		intent.ECCOverheadPercent != normalized.repo.ECCOverheadPercent ||
+		intent.UploadLimitBytesPerSecond != normalized.repo.UploadLimitBytesPerSecond ||
+		intent.DownloadLimitBytesPerSecond != normalized.repo.DownloadLimitBytesPerSecond ||
 		intent.ReviewedOptionsJSON != normalized.reviewedJSON {
 		return RepositoryCreationIntent{}, ErrRepositoryCreationSettingsMismatch
 	}
@@ -604,8 +620,9 @@ func CompleteRepositoryCreation(db *sql.DB, intent RepositoryCreationIntent, rep
 		(id,name,engine,connector,cold_storage,archive_write_class,location,canonical_identity,
 		 storage_identity_version,storage_identity_key,storage_identity_json,description,
 		 passphrase,connector_options,native_repository_id,profile_uuid,attachment_generation,metadata_cache_binding,check_schedule,next_check,
-		 maintenance_schedule,object_lock_json,next_maintenance,concurrency_mode,auto_unlock,created_at,ecc_overhead_percent)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		 maintenance_schedule,object_lock_json,next_maintenance,concurrency_mode,auto_unlock,created_at,ecc_overhead_percent,
+		 upload_limit_bytes_per_second,download_limit_bytes_per_second)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		intent.ID, intent.Name, intent.Engine, intent.Connector, intent.ColdStorage,
 		intent.ArchiveWriteClass, intent.Location, intent.CanonicalIdentity,
 		intent.StorageIdentityVersion, intent.StorageIdentityKey, intent.StorageIdentityJSON,
@@ -614,7 +631,7 @@ func CompleteRepositoryCreation(db *sql.DB, intent RepositoryCreationIntent, rep
 		NextRunFrom(intent.CheckSchedule, time.Now()), intent.MaintenanceSchedule,
 		objectLockJSON,
 		NextRunFrom(intent.MaintenanceSchedule, time.Now()), intent.ConcurrencyMode, repo.AutoUnlock, createdAt,
-		repo.ECCOverheadPercent)
+		repo.ECCOverheadPercent, intent.UploadLimitBytesPerSecond, intent.DownloadLimitBytesPerSecond)
 	if err != nil {
 		return "", err
 	}

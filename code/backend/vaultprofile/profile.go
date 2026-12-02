@@ -117,6 +117,42 @@ type VaultPreferences struct {
 	Name            string `json:"name"`
 	Description     string `json:"description"`
 	ConcurrencyMode string `json:"concurrencyMode"`
+	// This computer's bandwidth limits for the vault, in whole bytes per
+	// second. They are optional and written only when a limit is set, with no
+	// change to the schema version, so a profile without a limit stays
+	// byte-for-byte what it was before limits existed. A version that predates
+	// them can't parse a profile that carries one (unknown fields are
+	// rejected), exactly as with the marker-file job fields. Don't drop the
+	// omitempty. Absent means no limit; a present value must be at least
+	// models.MinimumStoredBandwidthLimit (see Validate).
+	UploadLimitBytesPerSecond   *int64 `json:"uploadLimitBytesPerSecond,omitempty"`
+	DownloadLimitBytesPerSecond *int64 `json:"downloadLimitBytesPerSecond,omitempty"`
+}
+
+// BandwidthLimits returns the limits in the form the vault row keeps them: 0
+// for no limit.
+func (preferences VaultPreferences) BandwidthLimits() (upload, download int64) {
+	if preferences.UploadLimitBytesPerSecond != nil {
+		upload = *preferences.UploadLimitBytesPerSecond
+	}
+	if preferences.DownloadLimitBytesPerSecond != nil {
+		download = *preferences.DownloadLimitBytesPerSecond
+	}
+	return upload, download
+}
+
+// SetBandwidthLimits stores the vault row's limits, leaving a direction
+// without a limit out of the record.
+func (preferences *VaultPreferences) SetBandwidthLimits(upload, download int64) {
+	preferences.UploadLimitBytesPerSecond = optionalBandwidthLimit(upload)
+	preferences.DownloadLimitBytesPerSecond = optionalBandwidthLimit(download)
+}
+
+func optionalBandwidthLimit(value int64) *int64 {
+	if value == 0 {
+		return nil
+	}
+	return &value
 }
 
 type BackupJob struct {
@@ -208,6 +244,7 @@ func BuildProfile(repo models.Repository, jobs []models.BackupJob, dormant []Bac
 		VaultPreferences: VaultPreferences{Name: repo.Name, Description: repo.Description, ConcurrencyMode: concurrencyMode},
 		Jobs:             []BackupJob{}, CreatedAt: created, UpdatedAt: updated,
 	}
+	profile.VaultPreferences.SetBandwidthLimits(repo.UploadLimitBytesPerSecond, repo.DownloadLimitBytesPerSecond)
 	for _, job := range jobs {
 		represented := map[string]bool{}
 		targets := append([]string(nil), job.PortableTargetIDs...)
@@ -315,6 +352,20 @@ func (p Profile) Validate() error {
 	}
 	if p.PasswordChange != nil && !exactUUID(p.PasswordChange.OperationUUID) {
 		return fmt.Errorf("vault profile password change fence is invalid")
+	}
+	// Deliberately the loose stored floor (1 KiB/s, so Restic never gets 0),
+	// the same for both engines because the profile doesn't record the engine,
+	// and not the forms' 5 Mbps minimum: a refused field makes the whole
+	// profile unreadable, so a later change to the forms' minimum must never
+	// turn an existing profile invalid. A field that is present has to hold a
+	// limit; no limit is written by leaving the field out.
+	for _, limit := range []struct {
+		direction string
+		value     *int64
+	}{{"upload", p.VaultPreferences.UploadLimitBytesPerSecond}, {"download", p.VaultPreferences.DownloadLimitBytesPerSecond}} {
+		if limit.value != nil && *limit.value < models.MinimumStoredBandwidthLimit {
+			return fmt.Errorf("vault profile %s bandwidth limit is invalid", limit.direction)
+		}
 	}
 	seen := map[string]bool{}
 	for _, job := range p.Jobs {

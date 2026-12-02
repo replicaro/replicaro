@@ -243,8 +243,9 @@ func runRepositoryTaskWithRuntime(ctx context.Context, db *sql.DB, repo models.R
 	// is sent. Unlike a pause found by the probe, the task is not moved to the
 	// five-minute recheck; it keeps the next regular due time that terminal
 	// persistence just set. Rechecking here would cost a failed row and up to
-	// a minute of vault-lock hold every five minutes for the whole outage, so
-	// a hanging share gets one silent failed row per scheduled run instead.
+	// an hour of vault-lock hold (the local-folder check's deadline) every
+	// five minutes for the whole outage, so a hanging share gets one silent
+	// failed row per scheduled run instead.
 	// The vault task itself never escalates: only the enabled scheduled
 	// backup jobs on the vault reach the 30-day unavailable issue, so a vault
 	// with none never raises one. Cloud vaults are intentionally excluded and

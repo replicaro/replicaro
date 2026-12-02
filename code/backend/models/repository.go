@@ -279,6 +279,12 @@ type Repository struct {
 	// re-reads it in between. It is local only: the protected root and profile
 	// don't carry it.
 	ECCOverheadPercent int `json:"eccOverheadPercent"`
+	// UploadLimitBytesPerSecond and DownloadLimitBytesPerSecond are this
+	// computer's bandwidth limits for the vault, in whole bytes per second; 0
+	// is no limit. Like ConcurrencyMode they belong to this computer's profile
+	// and are passed to the engine's own limiter (see bandwidth.go).
+	UploadLimitBytesPerSecond   int64 `json:"uploadLimitBytesPerSecond"`
+	DownloadLimitBytesPerSecond int64 `json:"downloadLimitBytesPerSecond"`
 	// ReconnectRequired is the vault's saved "needs reconnect" state (see
 	// package vaultreconnect). It drives the vault card's Reconnect button and
 	// message, so it survives a reload and shows in every browser.

@@ -57,6 +57,16 @@ const (
 	containerAPIListenPort       = 9460
 	containerRcloneAuthRelayPort = 53683
 	containerPackageMarkerPath   = "/opt/replicaro/.container-package"
+	// startupPasswordRecoveryTimeout bounds the startup attempt at every
+	// unfinished vault-password change (runner.PrepareStartupPasswordRecovery),
+	// which keeps each affected vault reserved while it runs. The attempt opens
+	// the vault with its engine, and a download limit on the vault can make
+	// that open alone take minutes, so the bound is generous; it only has to
+	// keep a vault whose storage stalls from staying reserved forever. When it
+	// runs out, a change still being prepared is rolled back and its operation
+	// fails, while one that hadn't started preparing keeps its phase and waits
+	// for Retry with its vault blocked.
+	startupPasswordRecoveryTimeout = 60 * time.Minute
 )
 
 // openRunningWebUI opens the running instance's URL for a second launch. Tests
@@ -1140,7 +1150,7 @@ func run() (result error) {
 	// worker or request exists; their recovery runs once the UI is served (see
 	// runner.StartupPasswordRecovery). A start that fails before then only
 	// releases the reservations.
-	passwordRecovery, err := runner.PrepareStartupPasswordRecovery(db, 30*time.Minute)
+	passwordRecovery, err := runner.PrepareStartupPasswordRecovery(db, startupPasswordRecoveryTimeout)
 	if err != nil {
 		_ = db.Close()
 		return fmt.Errorf("recover interrupted vault-password changes: %w", err)

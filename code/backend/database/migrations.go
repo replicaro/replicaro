@@ -136,6 +136,10 @@ func Migrate(db *sql.DB) error {
 		auto_unlock INTEGER NOT NULL DEFAULT 1 CHECK (auto_unlock IN (0,1)),
 		created_at DATETIME,
 		ecc_overhead_percent INTEGER NOT NULL DEFAULT 0 CHECK (ecc_overhead_percent >= 0),
+		upload_limit_bytes_per_second INTEGER NOT NULL DEFAULT 0
+			CHECK (upload_limit_bytes_per_second = 0 OR upload_limit_bytes_per_second >= 1024),
+		download_limit_bytes_per_second INTEGER NOT NULL DEFAULT 0
+			CHECK (download_limit_bytes_per_second = 0 OR download_limit_bytes_per_second >= 1024),
 		CHECK ((vault_size_bytes IS NULL AND vault_size_measured_at = '') OR
 		       (vault_size_bytes IS NOT NULL AND vault_size_measured_at <> '')),
 		CHECK ((cold_storage = 0 AND archive_write_class = '') OR
@@ -359,6 +363,10 @@ func Migrate(db *sql.DB) error {
 		created_at TEXT NOT NULL,
 		updated_at TEXT NOT NULL,
 		ecc_overhead_percent INTEGER NOT NULL DEFAULT 0 CHECK (ecc_overhead_percent >= 0),
+		upload_limit_bytes_per_second INTEGER NOT NULL DEFAULT 0
+			CHECK (upload_limit_bytes_per_second = 0 OR upload_limit_bytes_per_second >= 1024),
+		download_limit_bytes_per_second INTEGER NOT NULL DEFAULT 0
+			CHECK (download_limit_bytes_per_second = 0 OR download_limit_bytes_per_second >= 1024),
 		CHECK ((cold_storage = 0 AND archive_write_class = '') OR
 		       (cold_storage = 1 AND engine = 'restic' AND connector = 's3' AND archive_write_class IN ('DEEP_ARCHIVE','GLACIER')))
 	);
@@ -582,6 +590,21 @@ func Migrate(db *sql.DB) error {
 	if err := addColumnIfMissing(tx, "repository_creation_intents", "ecc_overhead_percent",
 		`INTEGER NOT NULL DEFAULT 0 CHECK (ecc_overhead_percent >= 0)`); err != nil {
 		return err
+	}
+	// A vault's bandwidth limits on this computer, in bytes per second (see
+	// models.Repository.UploadLimitBytesPerSecond), for the saved vault and
+	// for a pending creation, whose Retry has to ask for the same values.
+	// Existing rows get 0, no limit, which is what every vault and pending
+	// creation had before; nothing else changes for them. 1024 is the stored
+	// floor (models.MinimumStoredBandwidthLimit), below which Restic would get
+	// 0 KiB/s and read it as no limit.
+	for _, table := range []string{"repositories", "repository_creation_intents"} {
+		for _, column := range []string{"upload_limit_bytes_per_second", "download_limit_bytes_per_second"} {
+			if err := addColumnIfMissing(tx, table, column,
+				`INTEGER NOT NULL DEFAULT 0 CHECK (`+column+` = 0 OR `+column+` >= 1024)`); err != nil {
+				return err
+			}
+		}
 	}
 	// A completed_with_issues backup can carry a qualifier such as
 	// "locked_files" (see models.OperationIssueLockedFiles). Existing rows get

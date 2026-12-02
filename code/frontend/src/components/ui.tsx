@@ -89,6 +89,12 @@ const paths: Record<string, ReactNode> = {
     ),
     arrowUp: <path d="M12 19V5M6.5 10.5L12 5l5.5 5.5" />,
     plus: <path d="M12 5v14M5 12h14" />,
+    search: (
+        <>
+            <circle cx="11" cy="11" r="6.5" />
+            <path d="M16 16l4.5 4.5" />
+        </>
+    ),
     trash: (
         <>
             <path d="M4 7h16M9 7V4h6v3M6.5 7l1 13h9l1-13" />
@@ -202,7 +208,7 @@ export function Tooltip({
         ? (value: unknown) => `${originalClassName(value)} tooltip-trigger`.trim()
         : `${originalClassName ?? ""} tooltip-trigger`.trim();
 
-    const fitTooltip = (trigger: HTMLElement) => {
+    const fitTooltip = (trigger: HTMLElement, refitWhenFontsLoad = true) => {
         const popup = trigger.querySelector<HTMLElement>(":scope > .tooltip-popup");
         if (!popup) return;
         popup.style.left = "0px";
@@ -211,6 +217,15 @@ export function Tooltip({
         const rightLimit = document.documentElement.clientWidth - 16;
         const shift = Math.max(16 - bounds.left, Math.min(0, rightLimit - bounds.right));
         popup.style.left = `${shift}px`;
+        // The popup's JetBrains Mono is only downloaded once the first tooltip
+        // on a page is laid out (often by the measurement just above), so that
+        // tooltip was measured in the narrower fallback font and can run past
+        // the window's edge when the font swaps in. Fit it once more when the
+        // fonts have loaded. Keep the placement above immediate: waiting for the
+        // font first would delay the first tooltip on every page. If the pointer
+        // has left by then, the hidden popup is placed harmlessly and the next
+        // hover fits it again.
+        if (refitWhenFontsLoad && document.fonts?.status === "loading") void document.fonts.ready.then(() => fitTooltip(trigger, false));
     };
 
     return cloneElement(children, {

@@ -45,7 +45,7 @@ func normalizeCreateRepositoryDefaults(req *CreateRepositoryRequest) error {
 	if req.MaintenanceSchedule == "" {
 		req.MaintenanceSchedule = "daily"
 	}
-	return nil
+	return validateRequestedBandwidthLimits(req.UploadLimitBytesPerSecond, req.DownloadLimitBytesPerSecond)
 }
 
 func normalizeCreateColdStorage(req *CreateRepositoryRequest) error {
@@ -386,6 +386,7 @@ func handleRepositoryCreate(db *sql.DB, rcloneAuth *rcloneAuthStore, w http.Resp
 		ColdStorage: req.ColdStorage, ArchiveWriteClass: req.ArchiveWriteClass,
 		Description: req.Description, CheckSchedule: req.CheckSchedule,
 		MaintenanceSchedule: req.MaintenanceSchedule, ConcurrencyMode: req.ConcurrencyMode, ObjectLock: req.ObjectLock,
+		UploadLimitBytesPerSecond: req.UploadLimitBytesPerSecond, DownloadLimitBytesPerSecond: req.DownloadLimitBytesPerSecond,
 		ECCOverheadPercent: req.ECCOverheadPercent, AutoUnlock: true, ConnectorOptions: options,
 	})
 	if err != nil {
@@ -468,6 +469,7 @@ func handleRepositoryCreate(db *sql.DB, rcloneAuth *rcloneAuthStore, w http.Resp
 			Connector: intent.Connector, Location: intent.Location, Description: intent.Description,
 			Passphrase: req.Password, ConnectorOptions: options, CheckSchedule: intent.CheckSchedule,
 			MaintenanceSchedule: intent.MaintenanceSchedule, ConcurrencyMode: intent.ConcurrencyMode, ObjectLock: intent.ObjectLock,
+			UploadLimitBytesPerSecond: intent.UploadLimitBytesPerSecond, DownloadLimitBytesPerSecond: intent.DownloadLimitBytesPerSecond,
 			AutoUnlock: true, CreatedAt: createdAt,
 			ProfileUUID: uuid.NewString(), AttachmentGeneration: 1, ClientUUID: clientUUID,
 			RcloneConfigPath: rcloneConfigPath}
@@ -498,7 +500,10 @@ func handleRepositoryCreate(db *sql.DB, rcloneAuth *rcloneAuthStore, w http.Resp
 		Location: intent.Location, Passphrase: req.Password, ConnectorOptions: options,
 		ClientUUID: clientUUID, CheckSchedule: intent.CheckSchedule, MaintenanceSchedule: intent.MaintenanceSchedule,
 		ConcurrencyMode: intent.ConcurrencyMode,
-		ObjectLock:      intent.ObjectLock, ECCOverheadPercent: intent.ECCOverheadPercent, RcloneConfigPath: rcloneConfigPath}
+		// The limits go to Kopia's repository create and to every Restic
+		// command from the start, including the first connect and validation.
+		UploadLimitBytesPerSecond: intent.UploadLimitBytesPerSecond, DownloadLimitBytesPerSecond: intent.DownloadLimitBytesPerSecond,
+		ObjectLock: intent.ObjectLock, ECCOverheadPercent: intent.ECCOverheadPercent, RcloneConfigPath: rcloneConfigPath}
 	repoModel = applyIntentStorage(repoModel, intent)
 	engine, err := resolveEngine(repoModel)
 	if err != nil {
@@ -695,6 +700,7 @@ func handleRepositoryCreate(db *sql.DB, rcloneAuth *rcloneAuthStore, w http.Resp
 		Connector: intent.Connector, Location: intent.Location, Description: intent.Description,
 		Passphrase: req.Password, ConnectorOptions: options, CheckSchedule: intent.CheckSchedule,
 		MaintenanceSchedule: intent.MaintenanceSchedule, ConcurrencyMode: intent.ConcurrencyMode, ObjectLock: intent.ObjectLock,
+		UploadLimitBytesPerSecond: intent.UploadLimitBytesPerSecond, DownloadLimitBytesPerSecond: intent.DownloadLimitBytesPerSecond,
 		AutoUnlock: true, CreatedAt: preparedProfile.CreatedAt,
 		ProfileUUID: preparedProfile.ProfileUUID, AttachmentGeneration: preparedProfile.Attachment.Generation,
 		ClientUUID: clientUUID, NativeRepositoryID: nativeFingerprint, RcloneConfigPath: rcloneConfigPath,

@@ -640,6 +640,10 @@
       "mode": "100644"
     },
     {
+      "path": "code/backend/engines/bandwidth.go",
+      "mode": "100644"
+    },
+    {
       "path": "code/backend/engines/bounded_read.go",
       "mode": "100644"
     },
@@ -973,6 +977,10 @@
     },
     {
       "path": "code/backend/models/backupjob.go",
+      "mode": "100644"
+    },
+    {
+      "path": "code/backend/models/bandwidth.go",
       "mode": "100644"
     },
     {

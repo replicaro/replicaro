@@ -903,6 +903,17 @@ a.btn[aria-disabled="true"] {
     line-height: 1.15;
 }
 
+/* Buttons keep their label on one line, which is wider than the card's left
+   column in some languages (Greek most of all): in two columns the button
+   would be drawn over the steps, and in one column it would make a phone page
+   scroll sideways. The label wraps instead, centered in the button as a
+   single line is. A label that fits in its column on one line is not
+   affected. */
+.getting-started .btn {
+    white-space: normal;
+    text-align: center;
+}
+
 .getting-started-kicker {
     color: var(--accent-hover);
     font-family: "JetBrains Mono", monospace;
@@ -1173,6 +1184,42 @@ button.protection-ring { cursor: pointer; }
 .overview-stats .ok strong { color: var(--ok); }
 .overview-stats .danger strong { color: var(--danger); }
 
+/* The Vaults' Size tile's two small lines under its link, styled like the
+   stats lines of a Protect vault card (.vault-size-meta). */
+.overview-size-meta {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 3px;
+    margin-top: 6px;
+}
+
+.overview-size-meta small,
+.overview-size-meta .overview-size-refresh {
+    display: block;
+    margin: 0;
+    color: var(--text-faint);
+    font-family: inherit;
+    font-size: 11px;
+}
+
+.overview-size-meta .overview-size-refresh {
+    padding: 0;
+    border: 0;
+    background: transparent;
+    cursor: pointer;
+    line-height: inherit;
+    text-decoration: underline;
+    text-decoration-color: transparent;
+    text-underline-offset: 3px;
+}
+
+.overview-size-meta .overview-size-refresh:hover,
+.overview-size-meta .overview-size-refresh:focus-visible {
+    color: var(--text-muted);
+    text-decoration-color: currentColor;
+}
+
 .active-operations {
     margin-top: 32px;
     padding: 18px 20px 6px;
@@ -1341,6 +1388,61 @@ button.protection-ring { cursor: pointer; }
 
 .timeline-heading {
     margin-bottom: 8px;
+}
+
+/* The heading with its search icon. The tabs beside it leave this column
+   little room on a narrow window, so the icon wraps under the heading rather
+   than taking its 36 px from the heading text, which would otherwise break
+   into a letter or two per line. */
+.timeline-heading-title {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 8px;
+    min-width: 0;
+}
+
+.timeline-search-toggle {
+    display: inline-grid;
+    flex: none;
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    place-items: center;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+}
+
+.timeline-search-toggle:hover,
+.timeline-search-toggle[aria-expanded="true"] {
+    border-color: var(--hairline);
+    color: var(--text);
+}
+
+.timeline-search-toggle:focus-visible {
+    outline: 2px solid var(--accent);
+}
+
+/* The open box has a row of its own under the heading and the tabs, at every
+   width and in every language. Beside the heading it would compete with the
+   tabs for room, so whether the tabs wrap when it opens, and how far the list
+   moves, would depend on how long a language's tab names are. On its own row
+   it moves no tab, and it moves the list by the same one row everywhere. It
+   takes the whole width on a narrow window and stops at 24rem on a wide one,
+   at the start side, so it mirrors on a right-to-left page. */
+.timeline-search {
+    margin-bottom: 8px;
+}
+
+.timeline-search input {
+    display: block;
+    width: 100%;
+    max-width: 24rem;
+    padding: 4px 10px;
+    font-size: 13px;
 }
 
 .filter-pills,
@@ -1607,6 +1709,14 @@ button.protection-ring { cursor: pointer; }
 
 .job-heading-actions {
     gap: 12px;
+}
+
+/* While there is no vault, + Backup job is disabled inside a span that shows
+   why. Not every browser passes mouse events on from a disabled button, so the
+   pointer goes straight to the span, which then gets the hover that shows the
+   tooltip and keeps it inside the window, as with the run picker's rows. */
+.add-job-disabled-tooltip > .btn {
+    pointer-events: none;
 }
 
 .selection-count {
@@ -2721,6 +2831,22 @@ select option {
 
 .vault-job-speed-field {
 	grid-column: 1 / -1;
+}
+
+/* The two bandwidth limits form a row of their own under the job speed. */
+.vault-bandwidth-limits {
+	grid-column: 1 / -1;
+	min-width: 0;
+}
+
+/* Keeps the two inputs level when only one label wraps to a second line. */
+.vault-bandwidth-limits > .form-grid {
+	align-items: end;
+}
+
+.vault-bandwidth-limits .inline-error {
+	display: block;
+	margin-top: 8px;
 }
 
 .vault-settings-content {

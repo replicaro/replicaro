@@ -25,6 +25,38 @@ import (
 	"github.com/local/replicaro/vaultprofile"
 )
 
+// filesystemAdmissionTimeout bounds the checks run on a local-folder (fs)
+// vault before work on it starts, native validation included. Native
+// validation opens the vault, and with a download limit on the vault Kopia's
+// limiter can hold that open before any data moves: pinned Kopia 0.23.1
+// reserves 20 MB of download allowance for every index blob it reads with an
+// empty cache, which at the 5 Mbps minimum (625,000 bytes per second) is about
+// 32 seconds per blob. A vault with a handful of index blobs therefore waits a
+// few minutes, and one with roughly 110 index blobs not yet in its cache
+// reaches the hour and fails this check under the minimum download limit. The
+// bound only has to stop a hung share from holding the vault lock forever, and
+// an hour covers ordinary vaults at that limit.
+//
+// A share that answers the storage probe and then hangs costs up to an hour
+// per attempt, and these costs were accepted with the hour, not overlooked:
+//   - the vault lock is held for that long;
+//   - the check holds whatever slot the work that started it runs in: one of
+//     the backup runner's global slots (two by default), so two local-folder
+//     vaults on one hung share can hold up every other backup; one of the two
+//     slots that scheduled integrity checks and maintenance share; or the
+//     single Vault Size slot;
+//   - a profile synchronization pass waits for all of its vaults, so while
+//     one of them is stuck here the other vaults' profile retries come an
+//     hour or more apart;
+//   - the bounds after this check add to it: a download can hold the vault
+//     lock for about two hours without moving any data, up to an hour here
+//     and then up to an hour without progress (api.downloadStallLimit).
+//
+// Do not change this value without a product decision; it trades the costs
+// above against failing the check on a large vault under a low download
+// limit. Tests shorten it.
+var filesystemAdmissionTimeout = 60 * time.Minute
+
 // Options lets an existing operation family supply its already-established
 // control-plane and engine seams. Production callers normally use zero values;
 // the backup runner supplies its stricter writer proof through the same gate.
@@ -151,7 +183,8 @@ func admitUnderLock(
 		// to observation_timeout, which pauses a scheduled backup rather than
 		// failing it, except inside the password-recovery selector, whose
 		// error is returned as it is. Backup/restore payload work gets its
-		// ordinary deadline after admission returns.
+		// ordinary deadline after admission returns. See
+		// filesystemAdmissionTimeout for why the bound is an hour.
 		//
 		// A plain stat or open cannot be interrupted, so the in-process reads
 		// go through engines.ReadWithin: admission stops waiting when the
@@ -161,7 +194,7 @@ func admitUnderLock(
 		// the lock; do not replace them with direct calls (a hang would hold
 		// the lock again) or with a read shared across admissions (its result
 		// could predate a swapped or remounted folder).
-		resolutionContext, cancel := context.WithTimeout(ctx, time.Minute)
+		resolutionContext, cancel := context.WithTimeout(ctx, filesystemAdmissionTimeout)
 		defer cancel()
 		ctx = resolutionContext
 		// The vault runs only at its registered location; there is no cached

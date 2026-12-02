@@ -5,7 +5,23 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
+
+// engineVersionTimeout bounds `restic version` and `kopia --version`. Neither
+// command opens a vault, so a working binary answers at once; the bound only
+// keeps a binary that hangs from holding up whatever asked for the engine's
+// version. It is deliberately generous, and that has a cost when a binary
+// does hang: AllDescriptors probes both engines one after the other under
+// descriptorProbeMu, so every caller of it waits up to 20 minutes, and the
+// requests that ask for an engine's descriptor with a background context (for
+// example restore, File History, snapshot deletion and the connect form's
+// vault check) wait up to 10 minutes each. Snapshot deletion asks twice more
+// after it has taken the vault lock and can no longer be cancelled, once in
+// its worker's own check and once in DeleteSnapshots, each bounded on its own,
+// so there a hung binary also holds that vault's lock for up to 20 minutes.
+// Tests shorten it.
+var engineVersionTimeout = 10 * time.Minute
 
 type semanticVersion struct {
 	major, minor, patch int

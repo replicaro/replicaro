@@ -19,11 +19,13 @@ import {
 	getJobs,
 	markDashboardIssuesReviewed,
     getRepositories,
+	prepareVaultSize,
 } from "../services/api";
-import { EmptyState, Loading, Modal, Tooltip, duration, parseTime, timeAgo, useToast } from "../components/ui";
+import { EmptyState, Icon, Loading, Modal, Tooltip, duration, parseTime, timeAgo, useToast } from "../components/ui";
 import type {
 	ActivityEntry,
 	BackupJob,
+	DashboardSearch,
 	DashboardStats,
 	DashboardTimeline,
 	DashboardTimelineFilter,
@@ -62,18 +64,101 @@ const CANONICAL_UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{
 // shown.
 const timelineFeedFilter = (filter: TimelineFilter): DashboardTimelineFilter | null => filter === "issues" ? null : filter;
 
-// The loaded part of one timeline tab: the server's batches of up to 200
-// entries, newest first, and the cursor of the next older batch.
+// The loaded part of one timeline tab and search: the server's batches of up
+// to 200 entries, newest first, and the cursor of the next older batch. A
+// search is part of what the feed is, like its tab: the server applies it to
+// every batch, so batches of different searches can't be joined.
 interface TimelineFeed {
 	filter: DashboardTimelineFilter | null;
+	search: DashboardSearch | null;
 	items: DashboardTimelineItem[];
 	cursor: string;
 	hasMore: boolean;
 	loading: boolean;
 }
 
-const emptyTimelineFeed = (filter: DashboardTimelineFilter | null): TimelineFeed =>
-	({ filter, items: [], cursor: "", hasMore: false, loading: filter !== null });
+const emptyTimelineFeed = (filter: DashboardTimelineFilter | null, search: DashboardSearch | null): TimelineFeed =>
+	({ filter, search, items: [], cursor: "", hasMore: false, loading: filter !== null });
+
+// A search request waits until typing has paused this long.
+const TIMELINE_SEARCH_DELAY = 300;
+// The server refuses a longer search text.
+const TIMELINE_SEARCH_MAX_LENGTH = 200;
+// The operation kinds operationKindLabel has a label for. The server keeps no
+// list of its own: it compares the kinds it is sent with each operation's
+// stored kind, so a kind added here needs nothing on the server.
+const SEARCHABLE_OPERATION_KINDS = ["backup", "restore", "check", "maintenance", "delete", "delete_job",
+	"vault_password", "vault_settings", "remove_vault", "download"];
+
+// The page's approximation of the server's search folding
+// (foldMetadataSearchText behind replicaro_search_fold): accents (nonspacing
+// marks) are dropped and case is ignored. JavaScript has no Unicode case
+// folding, so it is not the same function, but it is close enough for the
+// kind labels. Upper case then lower case is the nearest JavaScript has. Two
+// letters are mapped by hand afterwards: final sigma to σ, because toLowerCase
+// turns a word-final Σ back into ς, and ß to ss, because toUpperCase leaves the
+// capital ẞ as it is and toLowerCase then gives ß, where folding gives ss for
+// both. One known difference: the page also takes Turkish dotless ı for i,
+// which only makes the label match a little more forgiving.
+function foldSearchText(value: string) {
+	return value.normalize("NFD").replace(/\p{Mn}/gu, "").toUpperCase().toLowerCase()
+		.replace(/ς/gu, "σ").replace(/ß/gu, "ss").normalize("NFC");
+}
+
+// wildcardContains reports whether folded contains pattern by the rule the
+// server applies to the search text (searchLikePattern, as in File History):
+// * stands for any run of characters, none included, ? for exactly one
+// character, and every other character for itself. A character is one code
+// point, as SQLite's LIKE counts them, not one UTF-16 unit. It is the usual
+// two-pointer wildcard match rather than a RegExp, so no typed character
+// needs escaping and a long run of * can't make the match backtrack for ages.
+function wildcardContains(folded: string, pattern: string) {
+	const text = Array.from(folded);
+	const wanted = ["*", ...Array.from(pattern), "*"];
+	let at = 0;
+	let next = 0;
+	let star = -1;
+	let starAt = 0;
+	while (at < text.length) {
+		if (next < wanted.length && wanted[next] === "*") {
+			star = next++;
+			starAt = at;
+		} else if (next < wanted.length && (wanted[next] === "?" || wanted[next] === text[at])) {
+			next++;
+			at++;
+		} else if (star >= 0) {
+			next = star + 1;
+			at = ++starAt;
+		} else {
+			return false;
+		}
+	}
+	while (next < wanted.length && wanted[next] === "*") next++;
+	return next === wanted.length;
+}
+
+// searchForText turns the text in the search box into the search the feeds
+// are asked for, or null for none. Besides the text it carries the operation
+// kinds whose label, as shown in the current language, matches the text. The
+// server can't work those out itself: stored titles are English and use other
+// words ("Check:", "Maintenance:"), and the labels exist only in the page's
+// catalogs, so without the kinds a search for "Integrity check", or for the
+// same words in another language, would miss the rows the tab and the tag
+// call that. The label match must follow the server's rule for the text
+// (wildcards included), or a text could find a job type here that the same
+// text, matched against stored titles, would not, and the other way round.
+function searchForText(text: string): DashboardSearch | null {
+	const trimmed = text.trim();
+	if (!trimmed) return null;
+	const folded = foldSearchText(trimmed);
+	return {
+		text: trimmed,
+		kinds: SEARCHABLE_OPERATION_KINDS.filter((kind) => wildcardContains(foldSearchText(operationKindLabel(kind)), folded)),
+	};
+}
+
+const sameTimelineSearch = (a: DashboardSearch | null, b: DashboardSearch | null) =>
+	a === b || (a !== null && b !== null && a.text === b.text && a.kinds.join() === b.kinds.join());
 
 // joinNewestTimelineBatch puts a refreshed newest batch in front of the older
 // batches already loaded, joined at the oldest entry of the batch that was
@@ -137,13 +222,15 @@ function requireTimelineBatch(batch: DashboardTimeline) {
 	return batch;
 }
 
-async function loadDashboardSnapshot(timelineFilter: DashboardTimelineFilter | null, operationID: string, requiredOperationIDs: string[] = []) {
+async function loadDashboardSnapshot(timelineFilter: DashboardTimelineFilter | null, timelineSearch: DashboardSearch | null, operationID: string, requiredOperationIDs: string[] = []) {
 	const exactIDs = [...new Set([...requiredOperationIDs, ...(operationID ? [operationID] : [])])];
 	const [stats, jobs, repos, timeline, passwordChanges, exactOperationGroups] = await Promise.all([
 		getDashboard(),
 		getJobs(),
 		getRepositories(),
-		timelineFilter === null ? null : getDashboardTimeline(timelineFilter).then(requireTimelineBatch),
+		// The search goes with every reload, or the reload would put the
+		// unsearched newest batch in place of the results.
+		timelineFilter === null ? null : getDashboardTimeline(timelineFilter, "", timelineSearch).then(requireTimelineBatch),
 		// Each vault's newest password change decides the blocked-vault link on
 		// timeline and issue rows. Without it the links are hidden and the rest
 		// of the page still loads.
@@ -169,7 +256,7 @@ async function loadDashboardSnapshot(timelineFilter: DashboardTimelineFilter | n
 			return [exact];
 		})),
 	]);
-	return { stats, jobs, repos, timelineFilter, timeline, passwordChanges, exactOperations: exactOperationGroups.flat() };
+	return { stats, jobs, repos, timelineFilter, timelineSearch, timeline, passwordChanges, exactOperations: exactOperationGroups.flat() };
 }
 
 async function loadRequiredTerminalOperations(ids: string[]) {
@@ -217,19 +304,55 @@ function operationLogPageLabel(page: OperationLogResponse) {
 // The "Vaults' Size" and "Protected Data" tiles add up the saved sizes the
 // Protect page's vault and job cards show (Repository.vaultSizeBytes,
 // BackupJob.sizeBytes) from the lists the dashboard already loads, and format
-// the sum the same way (readableSize). They must never start a measurement or
-// a request of their own. A vault or job that was never measured has no size
-// and is left out, so the sum covers only part of them; the tooltip says how
-// many were measured, so a partial sum isn't read as the whole. With nothing
-// measured the tile shows a dash. On a right-to-left page the value keeps
-// its number before its unit ("1.8 TB", not "TB 1.8").
-function SizeTile({ to, sizes, label, measuredText }: { to: string; sizes: Array<number | null | undefined>; label: string; measuredText: (measured: number, count: number) => string }) {
+// the sum the same way (readableSize). Showing the sums starts no measurement
+// and no request of its own. The one deliberate exception is the Vaults' Size
+// tile's "Refresh stats now" (VaultSizeStats below), which asks for a refresh
+// only when it is clicked, so opening or reloading the dashboard still never
+// fans out to every vault. The Protected Data tile has no such action: a
+// job's size is taken from its own backups' output and has nothing to
+// refresh. A vault or job that was never measured has no size and is left
+// out, so the sum covers only part of them; the tooltip says how many were
+// measured, so a partial sum isn't read as the whole. With nothing measured
+// the tile shows a dash. On a right-to-left page the value keeps its number
+// before its unit ("1.8 TB", not "TB 1.8"). Anything else the tile shows
+// (children) goes below the link, since a button can't sit inside one.
+function SizeTile({ to, sizes, label, measuredText, children }: { to: string; sizes: Array<number | null | undefined>; label: string; measuredText: (measured: number, count: number) => string; children?: ReactNode }) {
 	const measured = sizes.filter((size): size is number => typeof size === "number");
 	const value = measured.length ? readableSize(measured.reduce((sum, size) => sum + size, 0)) : "—";
 	const link = <Link to={to} aria-label={`${value} ${label}`}><strong><bdi dir="ltr">{value}</bdi></strong><span>{label}</span></Link>;
 	return <div className="overview-size-stat">{measured.length < sizes.length
 		? <Tooltip content={measuredText(measured.length, sizes.length)}>{link}</Tooltip>
-		: link}</div>;
+		: link}{children}</div>;
+}
+
+// An unreadable time counts as the oldest; it then shows as "—", as it would
+// on its vault card.
+const measuredTime = (value: string) => parseTime(value)?.getTime() ?? -Infinity;
+
+// VaultSizeStats is the two small lines under the Vaults' Size tile, worded and
+// styled like the stats lines of a vault card on the Protect page. The time is
+// the oldest measurement among the vaults that have one, so it says how old the
+// oldest part of the sum may be; never-measured vaults are left out of it, as
+// they are of the sum.
+//
+// While any vault's size refresh is running or waiting, whoever started it,
+// "Refreshing stats…" takes the action's place and links to the vault cards,
+// which show each vault's progress and failures; the tile shows neither. That
+// state comes with the dashboard figures (vaultSizeRefreshing) on the page's
+// regular reload, so the tile has no timer of its own and keeps no record of
+// the refreshes it asked for: the server already knows which are running, and
+// a second copy here would only drift from it.
+function VaultSizeStats({ repos, refreshing, onRefresh }: { repos: Repository[]; refreshing: boolean; onRefresh: () => void }) {
+	const oldest = repos.map((repo) => repo.vaultSizeMeasuredAt).filter(Boolean)
+		.reduce((current, value) => !current || measuredTime(value) < measuredTime(current) ? value : current, "");
+	return <div className="overview-size-meta">
+		<small>{t("ui.protect.sizeStatsUpdated", { time: oldest ? timeAgo(oldest) : t("ui.protect.notMeasuredYet") })}</small>
+		{refreshing
+			? <Link className="overview-size-refresh" to="/protect#vaults">{t("ui.protect.statsRefreshing")}</Link>
+			: <Tooltip content={t("ui.pages.protect.replicaro.periodically.refreshes.vault.size.stats.you.can.force.a.refr")}>
+				<button type="button" className="overview-size-refresh" aria-label={t("ui.pages.protect.refresh.stats.now")} onClick={onRefresh}>{t("ui.pages.protect.refresh.stats.now")}</button>
+			</Tooltip>}
+	</div>;
 }
 
 // A damaged record can have a time the page can't read, or no title, message
@@ -439,7 +562,7 @@ export default function Overview() {
     const [stats, setStats] = useState<DashboardStats | null>(null);
     const [jobs, setJobs] = useState<BackupJob[]>([]);
     const [repos, setRepos] = useState<Repository[]>([]);
-    const [timelineFeed, setTimelineFeed] = useState<TimelineFeed>(() => emptyTimelineFeed("all"));
+    const [timelineFeed, setTimelineFeed] = useState<TimelineFeed>(() => emptyTimelineFeed("all", null));
     const [timelineOlderLoading, setTimelineOlderLoading] = useState(false);
     const [timelineReloadKey, setTimelineReloadKey] = useState(0);
     // Operations fetched by ID: runs that finished while the page was open and
@@ -463,6 +586,15 @@ export default function Overview() {
     const [issueRequestKey, setIssueRequestKey] = useState(0);
     const [error, setError] = useState("");
     const [filter, setFilter] = useState<TimelineFilter>("all");
+    // The search box's text, and the search the feeds were last asked for
+    // (null for none), which follows the text once typing pauses. Neither is
+    // kept in the address.
+    const [searchOpen, setSearchOpen] = useState(false);
+    const [searchText, setSearchText] = useState("");
+    const [search, setSearch] = useState<DashboardSearch | null>(null);
+    const searchTimer = useRef(0);
+    const searchInput = useRef<HTMLInputElement>(null);
+    const searchToggle = useRef<HTMLButtonElement>(null);
     const [openOutput, setOpenOutput] = useState<string | null>(null);
 	const [openOutputText, setOpenOutputText] = useState("");
     const [openOutputLoading, setOpenOutputLoading] = useState(false);
@@ -490,6 +622,7 @@ export default function Overview() {
     const completedLogPager = useRef(new NativeLogPager());
 	const dashboardRequestSequence = useRef(0);
 	const timelineFilterRef = useRef<DashboardTimelineFilter | null>("all");
+	const timelineSearchRef = useRef<DashboardSearch | null>(null);
 	const timelineGeneration = useRef(0);
 	const timelineOlderRequestSequence = useRef(0);
 	const priorActiveOperationIDs = useRef<Set<string> | null>(null);
@@ -518,10 +651,21 @@ export default function Overview() {
 		}
 		return [...operationByID.values()];
 	}, [pinnedOperations, timelineFeed.items]);
+	// While a search is active the list shows only what the server found. Runs
+	// fetched by ID (just finished, or named by a link) never went through the
+	// search, and the page can't tell whether they match, so they are left out
+	// of the list until the search ends. They stay in operations, which the
+	// details and logs look runs up in.
+	const timelineOperations = useMemo(
+		() => search ? timelineFeed.items.flatMap((item) => item.kind === "operation" ? [item.operation] : []) : operations,
+		[operations, search, timelineFeed.items],
+	);
 	const logs = useMemo<ActivityEntry[]>(
 		() => timelineFeed.items.flatMap((item) => item.kind === "log" ? [item.log] : []),
 		[timelineFeed.items],
 	);
+
+    useEffect(() => () => window.clearTimeout(searchTimer.current), []);
 
     useEffect(() => () => {
         completedLogRequestSequence.current++;
@@ -570,14 +714,27 @@ export default function Overview() {
 		setRepos(snapshot.repos);
 		// Terminal rows that this run's disappearance tracking fetched by ID are
 		// kept, as they may fall inside older batches loaded before they finished.
+		// A finished run a link names (?timelineOperation= or ?operation=) is kept
+		// the same way. Once the row has been focused, or its details closed, the
+		// address no longer names it and the next reload stops fetching it, so a
+		// run older than the loaded batches would drop out of the list right
+		// after it was shown. The map is trimmed to MAX_RETAINED_TERMINAL_OPERATIONS,
+		// oldest entries first, only when runs are seen to finish, so in a very
+		// long session a linked run can still leave the list once enough later
+		// runs have finished.
+		snapshot.exactOperations.forEach((operation) => {
+			if (!operationIsActive(operation)) retainedTerminalOperations.current.set(operation.id, operation);
+		});
 		const operationByID = new Map(retainedTerminalOperations.current);
 		snapshot.exactOperations.forEach((operation) => operationByID.set(operation.id, operation));
 		setPinnedOperations([...operationByID.values()]);
 		setPasswordChanges(snapshot.passwordChanges);
-		// A batch requested for a tab that has since been left is not used, nor
-		// one requested for a tab that a refresh captured before a switch.
+		// A batch requested for a tab or search that has since been left is not
+		// used, nor one requested for a tab or search that a refresh captured
+		// before a switch.
 		const timeline = snapshot.timeline;
-		if (timeline && timelineRequestGeneration === timelineGeneration.current && snapshot.timelineFilter === timelineFilterRef.current) {
+		if (timeline && timelineRequestGeneration === timelineGeneration.current &&
+			snapshot.timelineFilter === timelineFilterRef.current && snapshot.timelineSearch === timelineSearchRef.current) {
 			setTimelineFeed((current) => joinNewestTimelineBatch(current, timeline));
 		}
 		const pendingActive = pendingActiveCommit.current;
@@ -597,17 +754,68 @@ export default function Overview() {
 		setTimelineFeed((current) => current.loading ? { ...current, loading: false } : current);
 	}, []);
 
-	// A tab with a different feed starts again from its newest batch, and
-	// responses still on their way for the previous one are ignored.
-	const switchTimelineFeed = useCallback((nextFilter: TimelineFilter) => {
+	// A tab or search with a different feed starts again from its newest
+	// batch, and responses still on their way for the previous one are
+	// ignored. A tab change keeps the search: the box still shows it, and it
+	// applies within whichever tab is selected.
+	const switchTimelineFeed = useCallback((nextFilter: TimelineFilter, nextSearch = timelineSearchRef.current) => {
 		timelineOlderRequestSequence.current++;
 		setTimelineOlderLoading(false);
 		const feedFilter = timelineFeedFilter(nextFilter);
-		if (feedFilter === timelineFilterRef.current) return;
+		if (feedFilter === timelineFilterRef.current && nextSearch === timelineSearchRef.current) return;
 		timelineFilterRef.current = feedFilter;
+		timelineSearchRef.current = nextSearch;
 		timelineGeneration.current++;
-		setTimelineFeed(emptyTimelineFeed(feedFilter));
+		setTimelineFeed(emptyTimelineFeed(feedFilter, nextSearch));
 	}, []);
+
+	// A new search starts the selected tab's feed over, as a tab change does,
+	// and answers still on their way for the old search are dropped. On the
+	// Issues tab the list is emptied and "Load older" waits for the answer,
+	// or older pages of the old search could be joined to the new one.
+	const applySearch = useCallback((nextSearch: DashboardSearch | null) => {
+		if (sameTimelineSearch(nextSearch, timelineSearchRef.current)) return;
+		if (timelineFilterRef.current === null) {
+			issueFeedGeneration.current++;
+			issueResponseGeneration.current++;
+			setIssueEvents([]);
+			setIssuesHasMore(false);
+			setIssuesCursor("");
+			setIssuesLoading(true);
+		}
+		switchTimelineFeed(timelineFilterRef.current ?? "issues", nextSearch);
+		setSearch(nextSearch);
+		setVisible(TIMELINE_PAGE_SIZE);
+	}, [switchTimelineFeed]);
+	// Each change waits for typing to pause before it asks the server, since
+	// every search reloads the selected tab from its newest batch. An emptied
+	// box brings the full list back at once.
+	const changeSearchText = useCallback((text: string) => {
+		setSearchText(text);
+		window.clearTimeout(searchTimer.current);
+		const nextSearch = searchForText(text);
+		if (!nextSearch) {
+			applySearch(null);
+			return;
+		}
+		searchTimer.current = window.setTimeout(() => applySearch(nextSearch), TIMELINE_SEARCH_DELAY);
+	}, [applySearch]);
+	const closeSearch = useCallback(() => {
+		changeSearchText("");
+		setSearchOpen(false);
+	}, [changeSearchText]);
+
+	// A link to one run (?operation= or ?timelineOperation=, from a
+	// notification or another page) has to be able to show that run's row,
+	// which an active search leaves out of the list until it ends. So the link
+	// ends the search and the row can be found and focused at once. Otherwise
+	// the focus would wait for the user to clear the search, and the page
+	// would then jump to a row they had stopped looking for.
+	useEffect(() => {
+		if (!dashboardOperationID) return;
+		const timer = window.setTimeout(closeSearch, 0);
+		return () => window.clearTimeout(timer);
+	}, [closeSearch, dashboardOperationID]);
 
     useEffect(() => {
         let active = true;
@@ -620,7 +828,9 @@ export default function Overview() {
 			const timelineRequestGeneration = timelineGeneration.current;
             if (filter === "issues") {
                 const responseGeneration = ++issueResponseGeneration.current;
-                getDashboardIssues()
+                // Like the timeline, the Issues reload carries the search, or it
+                // would replace the results with the unsearched list.
+                getDashboardIssues(TIMELINE_PAGE_SIZE, "", search)
                     .then((response) => {
                         if (!active ||
                             reviewGeneration !== issueReviewGeneration.current ||
@@ -641,7 +851,7 @@ export default function Overview() {
                         }
                     });
             }
-            loadDashboardSnapshot(timelineFilter, dashboardOperationID)
+            loadDashboardSnapshot(timelineFilter, search, dashboardOperationID)
                 .then((snapshot) => {
                     if (!active ||
 						dashboardGeneration !== dashboardRequestSequence.current ||
@@ -671,7 +881,7 @@ export default function Overview() {
             active = false;
             window.clearInterval(timer);
         };
-    }, [commitDashboardSnapshot, dashboardOperationID, filter, issueRequestKey, stopTimelineLoading, timelineReloadKey]);
+    }, [commitDashboardSnapshot, dashboardOperationID, filter, issueRequestKey, search, stopTimelineLoading, timelineReloadKey]);
 
     useEffect(() => {
 		let active = true;
@@ -684,11 +894,12 @@ export default function Overview() {
 			const refreshIDs = new Set<string>();
 			const timelineRequestGeneration = timelineGeneration.current;
 			const timelineFilter = timelineFilterRef.current;
+			const timelineSearch = timelineSearchRef.current;
 			try {
 				const requiredIDs = [...pendingTerminalIDs.current];
 				pendingTerminalIDs.current.clear();
 				requiredIDs.forEach((id) => refreshIDs.add(id));
-				let snapshot = await loadDashboardSnapshot(timelineFilter, dashboardOperationIDRef.current, requiredIDs);
+				let snapshot = await loadDashboardSnapshot(timelineFilter, timelineSearch, dashboardOperationIDRef.current, requiredIDs);
 				if (!active) return;
 
 				// A later disappearance means the first full snapshot no longer lines up
@@ -698,7 +909,7 @@ export default function Overview() {
 					const additionalIDs = [...pendingTerminalIDs.current];
 					pendingTerminalIDs.current.clear();
 					additionalIDs.forEach((id) => refreshIDs.add(id));
-					snapshot = await loadDashboardSnapshot(timelineFilter, dashboardOperationIDRef.current, [...refreshIDs]);
+					snapshot = await loadDashboardSnapshot(timelineFilter, timelineSearch, dashboardOperationIDRef.current, [...refreshIDs]);
 					if (!active) return;
 				}
 				const operationByID = new Map([
@@ -897,7 +1108,7 @@ export default function Overview() {
         const repoById = new Map(repos.map((repo) => [repo.id, repo]));
         const jobById = new Map(jobs.map((job) => [job.id, job]));
 
-        const operationEvents = operations
+        const operationEvents = timelineOperations
             .filter((operation) => operation.status !== "queued" && operation.status !== "running")
             .map((operation): TimelineEvent => {
             const job = jobById.get(operation.jobId);
@@ -951,7 +1162,7 @@ export default function Overview() {
             const bTime = time(b);
             return aTime === bTime ? 0 : bTime > aTime ? 1 : -1;
         });
-    }, [jobs, logs, operations, repos]);
+    }, [jobs, logs, repos, timelineOperations]);
 
     useEffect(() => {
         const operationID = searchParams.get("timelineOperation") ?? "";
@@ -1057,7 +1268,12 @@ export default function Overview() {
         setFilter(nextFilter);
         setVisible(TIMELINE_PAGE_SIZE);
     };
+    // The hero's issue links (the "N issues" link, the ring and the Issues
+    // tile) promise all of the issues they count, so they end a search left in
+    // the box, which a plain tab click keeps. closeSearch moves the search
+    // reference to none before selectFilter reads it.
     const showIssues = () => {
+        closeSearch();
         selectFilter("issues");
         window.requestAnimationFrame(() => {
             document.getElementById("timeline")?.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -1071,13 +1287,13 @@ export default function Overview() {
             }
             // Everything loaded is shown: fetch the next older batch and show the
             // first entries of it the same way.
-            const { filter: feedFilter, cursor } = timelineFeed;
+            const { filter: feedFilter, search: feedSearch, cursor } = timelineFeed;
             if (timelineOlderLoading || timelineFeed.loading || !timelineFeed.hasMore || feedFilter === null) return;
             const timelineRequestGeneration = timelineGeneration.current;
             const requestSequence = ++timelineOlderRequestSequence.current;
             const shown = filtered.length;
             setTimelineOlderLoading(true);
-            getDashboardTimeline(feedFilter, cursor)
+            getDashboardTimeline(feedFilter, cursor, feedSearch)
                 .then(requireTimelineBatch)
                 .then((batch) => {
                     if (requestSequence !== timelineOlderRequestSequence.current ||
@@ -1102,7 +1318,7 @@ export default function Overview() {
 		const reviewGeneration = issueReviewGeneration.current;
         const feedGeneration = issueFeedGeneration.current;
         const responseGeneration = ++issueResponseGeneration.current;
-        getDashboardIssues(TIMELINE_LOAD_MORE_SIZE, issuesCursor)
+        getDashboardIssues(TIMELINE_LOAD_MORE_SIZE, issuesCursor, search)
             .then((response) => {
 				if (reviewGeneration !== issueReviewGeneration.current ||
                     feedGeneration !== issueFeedGeneration.current ||
@@ -1224,6 +1440,29 @@ export default function Overview() {
             setReviewingIssues(false);
         }
     };
+	// "Refresh stats now" on the Vaults' Size tile sends the vault card's forced
+	// refresh for every vault in the list, then runs the regular reload once
+	// (timelineReloadKey reruns the whole reload: figures, jobs, vaults and
+	// timeline). The reload waits until every request has returned, because
+	// the server marks a refresh as waiting before it answers, so that reload
+	// already shows "Refreshing stats…". A refresh that fails later is shown on
+	// its vault card. A request that fails outright usually fails for every
+	// vault for the same reason (the server can't be reached), so the click
+	// gets one toast, not one per vault.
+	//
+	// The tile deliberately asks every vault and filters none, not even one the
+	// Protect page shows as blocked (a password change waiting to be
+	// continued, for one). A vault that can't be measured records the failure
+	// on its own card and as a warning, each time this is clicked, which is
+	// where the user looks for it. Do not add a filter here without a product
+	// decision.
+	const refreshVaultSizes = () => {
+		void Promise.allSettled(repos.map((repo) => prepareVaultSize(repo.id, true))).then((results) => {
+			const failed = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
+			if (failed) toast("error", (failed.reason as Error).message);
+			setTimelineReloadKey((key) => key + 1);
+		});
+	};
 	const closeActiveOperation = () => {
 		querySelectedOperationID.current = "";
 		resetOperationDetail();
@@ -1376,7 +1615,10 @@ export default function Overview() {
                     )}
                     <div className="overview-stats">
                         <div><Link to="/protect#vaults"><strong>{formatDisplayNumber(stats?.repositoryCount ?? repos.length)}</strong><span>{t("ui.pages.overview.vaults")}</span></Link></div>
-                        <SizeTile to="/protect#vaults" sizes={repos.map((repo) => repo.vaultSizeBytes)} label={t("ui.overview.vaultsSize")} measuredText={(measured, count) => t("ui.overview.vaultsMeasured", { measured, count })} />
+                        <SizeTile to="/protect#vaults" sizes={repos.map((repo) => repo.vaultSizeBytes)} label={t("ui.overview.vaultsSize")} measuredText={(measured, count) => t("ui.overview.vaultsMeasured", { measured, count })}>
+                            {/* With no vault there is nothing measured and nothing to refresh, so the tile shows only its dash. */}
+                            {repos.length > 0 && <VaultSizeStats repos={repos} refreshing={Boolean(stats?.vaultSizeRefreshing)} onRefresh={refreshVaultSizes} />}
+                        </SizeTile>
                         <div><Link to="/protect#jobs"><strong>{formatDisplayNumber(stats?.jobCount ?? jobs.length)}</strong><span>{t("ui.pages.overview.jobs.2")}</span></Link></div>
                         <SizeTile to="/protect#jobs" sizes={jobs.map((job) => job.sizeBytes)} label={t("ui.overview.protectedData")} measuredText={(measured, count) => t("ui.overview.jobsMeasured", { measured, count })} />
                         <div className="ok"><strong>{formatDisplayNumber(stats?.successfulRuns ?? 0)}</strong><span>{t("ui.pages.overview.runs.ok")}</span></div>
@@ -1500,7 +1742,20 @@ export default function Overview() {
 
             <section className="timeline-section" id="timeline">
                 <div className="section-heading timeline-heading">
-                    <h2>{t("ui.pages.overview.timeline")}</h2>
+                    <div className="timeline-heading-title">
+                        <h2>{t("ui.pages.overview.timeline")}</h2>
+                        <button
+                            ref={searchToggle}
+                            type="button"
+                            className="timeline-search-toggle"
+                            aria-label={t("ui.pages.overview.search.timeline")}
+                            aria-expanded={searchOpen}
+                            aria-controls={searchOpen ? "timeline-search-input" : undefined}
+                            onClick={() => searchOpen ? searchInput.current?.focus() : setSearchOpen(true)}
+                        >
+                            <Icon name="search" size={16} />
+                        </button>
+                    </div>
                     <div className="filter-pills" role="group" aria-label={t("ui.pages.overview.timeline.filters")}>
                         {timelineFilters.map(({ value, label }) => (
                             <button
@@ -1513,12 +1768,51 @@ export default function Overview() {
                         ))}
                     </div>
                 </div>
+                {/* The box opens from the icon and stays open while it holds
+                    text. Escape empties and closes it and puts the focus back on
+                    the icon; an empty box closes when it loses focus. It comes
+                    after the tabs, as it does on screen, so Tab goes icon, tabs,
+                    box. Searches are not held back while an input method composes
+                    text: keyboards that compose every word, as Android's do, would
+                    then search only when a word is committed and the box would
+                    feel dead. The cost is a few extra searches for half-typed text
+                    with Japanese, Chinese or Korean input, after the same typing
+                    pause as any other text. Escape pressed during a composition
+                    cancels the composition, so it must not also empty and close
+                    the box; that is read from the key event itself (isComposing,
+                    or keyCode 229, which some browsers send instead), never from
+                    state kept between events, which a box closed mid-composition
+                    would never get the chance to reset. */}
+                {searchOpen && (
+                    <div className="timeline-search" role="search">
+                        <input
+                            ref={searchInput}
+                            id="timeline-search-input"
+                            type="search"
+                            autoFocus
+                            value={searchText}
+                            maxLength={TIMELINE_SEARCH_MAX_LENGTH}
+                            placeholder={t("ui.pages.overview.search.timeline")}
+                            aria-label={t("ui.pages.overview.search.timeline")}
+                            onChange={(event) => changeSearchText(event.target.value)}
+                            onKeyDown={(event) => {
+                                if (event.key !== "Escape" || event.nativeEvent.isComposing || event.keyCode === 229) return;
+                                event.preventDefault();
+                                closeSearch();
+                                searchToggle.current?.focus();
+                            }}
+                            onBlur={() => { if (!searchText.trim()) closeSearch(); }}
+                        />
+                    </div>
+                )}
 
                 {(filter === "issues" ? issuesLoading && filtered.length === 0 : timelineFeed.loading) ? (
                     <Loading />
                 ) : filtered.length === 0 ? (
                     <EmptyState icon="history" title={t("ui.pages.overview.nothing.in.this.view")}>
-                        <p>{t("ui.pages.overview.completed.operations.and.system.activity.will.appear.here")}</p>
+                        {/* Under a search with no result this sentence would read as
+                            if nothing had happened yet. */}
+                        {!search && <p>{t("ui.pages.overview.completed.operations.and.system.activity.will.appear.here")}</p>}
                     </EmptyState>
                 ) : (
                     <div className="timeline-list">

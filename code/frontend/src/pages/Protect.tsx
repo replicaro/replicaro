@@ -1,5 +1,6 @@
 import { formatDisplayDateTime, formatDisplayNumber, getEffectiveLocale, knownMessage, renderMessage, t } from "../i18n";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { FormEvent, RefObject } from "react";
 import { Link, useNavigate } from "react-router-dom";
 
 import { DirectoryField } from "../components/DirectoryPicker";
@@ -1337,6 +1338,10 @@ interface VaultForm {
 	objectLock: ObjectLockSettings;
 	// Requested Kopia error correction overhead for a new vault; 0 is off.
 	eccOverheadPercent: number;
+	// The bandwidth limit fields exactly as typed, in Mbps; empty is no limit.
+	// See bandwidthLimitBytes for how they become bytes per second.
+	uploadLimit: string;
+	downloadLimit: string;
 }
 
 const emptyJob: JobForm = {
@@ -1777,6 +1782,8 @@ const emptyVault = (integration?: StorageIntegration, engine: VaultForm["engine"
 	concurrencyMode: "native",
 	objectLock: emptyObjectLock(),
 	eccOverheadPercent: 0,
+	uploadLimit: "",
+	downloadLimit: "",
 });
 
 // Keep old/imported high-speed values usable while making provider changes
@@ -1788,6 +1795,64 @@ function compatibleConcurrencyMode(connector: string, mode: VaultForm["concurren
 function compatibleVaultForm(form: VaultForm): VaultForm {
 	const concurrencyMode = compatibleConcurrencyMode(form.connector, form.concurrencyMode);
 	return concurrencyMode === form.concurrencyMode ? form : { ...form, concurrencyMode };
+}
+
+// A vault's bandwidth limits are typed in Mbps and stored as whole bytes per
+// second; 1 Mbps is exactly 125,000 bytes per second. The server refuses a new
+// limit below 5 Mbps (models.MinimumRequestedBandwidthLimit) and above
+// 1,000,000 Mbps; the form checks the minimum itself so it can say why.
+const BANDWIDTH_BYTES_PER_MBPS = 125_000;
+const MINIMUM_BANDWIDTH_LIMIT_MBPS = 5;
+const MAXIMUM_BANDWIDTH_LIMIT_MBPS = 1_000_000;
+
+// A number field reports "" both when it is empty and when it holds text the
+// browser can't read as a number ("5e", "-", "5-5"). The form keeps the second
+// case as this marker instead of "", so bandwidthLimitBytes refuses the field
+// like a value below the minimum. Read as "", the field would be saved as "no
+// limit" (clearing a saved one) while the typed text stays on screen.
+const UNREADABLE_BANDWIDTH_LIMIT = "unreadable";
+
+// Shows a saved limit in Mbps. A whole number of bytes divided by 125,000 ends
+// within six decimals (dividing by 125,000 is multiplying by 8 and dividing by
+// 10^6), and String() prints that quotient exactly, so bandwidthLimitBytes
+// turns the text back into the same bytes. That keeps a value set through the
+// API that isn't a whole thousandth of a Mbps (say 625,001, shown as
+// 5.000008) unchanged when the form is saved untouched.
+function bandwidthLimitText(bytesPerSecond: number | undefined): string {
+	if (!bytesPerSecond || !Number.isSafeInteger(bytesPerSecond) || bytesPerSecond < 0) return "";
+	return String(bytesPerSecond / BANDWIDTH_BYTES_PER_MBPS);
+}
+
+// Turns a limit field into bytes per second: 0 for an empty field (no limit),
+// or null when the form must refuse the field with its too-small message.
+// Every form checks in the same order: text the browser couldn't read (the
+// marker above, which isn't a number), then anything below the minimum, 0 and
+// negative values included, since the message tells the user to leave the
+// field empty for no limit. Only then is the value converted.
+//
+// The result is always a whole number, because the server takes whole bytes
+// only. Rounding is safe: the field allows three decimals, and every value with
+// up to three decimals is a whole number of bytes (a thousandth of a Mbps is
+// 125 bytes), so rounding only removes floating-point noise there (8.001 *
+// 125000 is 1000124.9999999999). The same holds for every saved value
+// bandwidthLimitText shows. Anything finer is rounded to the nearest byte
+// (5.0001 Mbps is sent as 625,013). An exponent form within the range, such as
+// "1e3", converts like any other number. Only a value above the maximum is
+// refused, by the server, whose refusal shows like any other failed save. The
+// result is capped at Number.MAX_SAFE_INTEGER so that the request carries a
+// whole number the server can read even then: above about 7.4e13 Mbps the
+// product no longer fits the server's 64-bit integer (the server would answer
+// with a decoder error instead of its range message), and from about
+// 1.44e303 Mbps it is Infinity, which JSON sends as null (a settings save
+// would then keep the saved limit and still report success). Text past the
+// largest double, such as "1e400", doesn't arrive as a number: Chromium's
+// number field reports it as unreadable, so it gets the marker above.
+function bandwidthLimitBytes(text: string): number | null {
+	const value = text.trim();
+	if (!value) return 0;
+	const mbps = Number(value);
+	if (Number.isNaN(mbps) || mbps < MINIMUM_BANDWIDTH_LIMIT_MBPS) return null;
+	return Math.min(Math.round(mbps * BANDWIDTH_BYTES_PER_MBPS), Number.MAX_SAFE_INTEGER);
 }
 
 // A warning that comes and goes under a form field while the user edits the
@@ -2623,6 +2688,7 @@ function VaultCareFields({
 	maintenanceDisabled = false,
 	integrityLockedHelp = "",
 	maintenanceLockedHelp = "",
+	bandwidthRefusals,
 	onChange,
 }: {
 	form: VaultForm;
@@ -2631,6 +2697,7 @@ function VaultCareFields({
 	maintenanceDisabled?: boolean;
 	integrityLockedHelp?: string;
 	maintenanceLockedHelp?: string;
+	bandwidthRefusals: number;
 	onChange: (next: VaultForm) => void;
 }) {
 	return (
@@ -2648,6 +2715,112 @@ function VaultCareFields({
 				{maintenanceDisabled && maintenanceLockedHelp && <small>{maintenanceLockedHelp}</small>}
 			</label>
 			<JobSpeedField connector={form.connector} value={form.concurrencyMode} disabled={disabled} onChange={(concurrencyMode) => onChange({ ...form, concurrencyMode })} />
+			<BandwidthLimitFields upload={form.uploadLimit} download={form.downloadLimit} disabled={disabled} refusals={bandwidthRefusals} onChange={(limits) => onChange({ ...form, uploadLimit: limits.upload, downloadLimit: limits.download })} />
+		</div>
+	);
+}
+
+// The upload and download limits sit together on a row of their own under the
+// job speed field (the CSS rule spans the whole grid). Placed beside the job
+// speed, a limit would read as another job speed setting, and it isn't one:
+// it caps the engine's traffic for every command on the vault.
+//
+// Both inputs are ordinary number fields, as elsewhere on the page. Which
+// decimal mark they accept depends on the browser's own language, not on the
+// language chosen in the app: in a browser set to English, a typed "5,5" loses
+// its comma and becomes 55. The page doesn't read a decimal comma itself.
+//
+// The too-small message appears for a field only once a save, create or
+// connect was refused over it (refusals counts those refusals, and each new
+// one marks every field that is invalid at that moment). It goes away as soon
+// as the value is valid again. Showing it on every keystroke would announce it
+// and push the form down while the user is still typing, say, the "1" of
+// "100". Don't show it when the field loses focus either: a mouse click on
+// Save, Create vault, Connect vault or Cancel takes the focus on mouse-down,
+// the message would then push the button down before mouse-up, and the click
+// would be lost.
+function BandwidthLimitFields({
+	upload,
+	download,
+	disabled = false,
+	refusals,
+	onChange,
+}: {
+	upload: string;
+	download: string;
+	disabled?: boolean;
+	refusals: number;
+	onChange: (limits: { upload: string; download: string }) => void;
+}) {
+	const helpId = useId();
+	const errorId = useId();
+	const uploadInput = useRef<HTMLInputElement>(null);
+	const downloadInput = useRef<HTMLInputElement>(null);
+	const invalid = { upload: bandwidthLimitBytes(upload) === null, download: bandwidthLimitBytes(download) === null };
+	const [marked, setMarked] = useState({ upload: false, download: false });
+	const [seenRefusals, setSeenRefusals] = useState(refusals);
+	if (refusals !== seenRefusals) {
+		setSeenRefusals(refusals);
+		setMarked(invalid);
+	} else if ((marked.upload && !invalid.upload) || (marked.download && !invalid.download)) {
+		// A valid value ends the mark whatever put it there: typing, or the form
+		// replacing the value (discarding changes before a tool runs, choosing a
+		// profile, switching to join). Clearing it only on typing would leave
+		// the mark on, and the next invalid keystroke would show the message
+		// without any refusal. This is an else branch so that it never overrides
+		// the marks a new refusal sets in the same render.
+		setMarked({ upload: marked.upload && invalid.upload, download: marked.download && invalid.download });
+	}
+	const shown = { upload: invalid.upload && marked.upload, download: invalid.download && marked.download };
+	// React doesn't write "" into a number field that already reports "", and
+	// that is also what the field reports for text it can't read. So when the
+	// form puts an empty value back (discarding changes, switching to join),
+	// unreadable text would stay on screen over an empty limit; clear it here.
+	useLayoutEffect(() => {
+		for (const [input, value] of [[uploadInput.current, upload], [downloadInput.current, download]] as const) {
+			if (input && value === "" && input.validity.badInput) input.value = "";
+		}
+	});
+	// The other way round: a field that is newly mounted (hiding and showing
+	// Advanced settings in the create form rebuilds it) starts out empty, but
+	// the form may still hold the marker for unreadable text typed before.
+	// Create would then be refused over a field that looks empty, so the limit
+	// goes back to empty to match what the field shows.
+	useLayoutEffect(() => {
+		const stale = (input: HTMLInputElement | null, value: string) =>
+			value === UNREADABLE_BANDWIDTH_LIMIT && input !== null && !input.validity.badInput;
+		const staleUpload = stale(uploadInput.current, upload);
+		const staleDownload = stale(downloadInput.current, download);
+		if (staleUpload || staleDownload) onChange({ upload: staleUpload ? "" : upload, download: staleDownload ? "" : download });
+		// Only a field that was just mounted can disagree with the form this way.
+		// eslint-disable-next-line react-hooks/exhaustive-deps
+	}, []);
+	const field = (key: "upload" | "download", label: string, value: string, ref: RefObject<HTMLInputElement | null>) => {
+		// Handles input as well as change events: React reports a change only
+		// when the field's value differs, and typing "-" into an empty field
+		// leaves it at "", so only the input event shows the unreadable text.
+		const change = (event: FormEvent<HTMLInputElement>) => {
+			const next = event.currentTarget.validity.badInput ? UNREADABLE_BANDWIDTH_LIMIT : event.currentTarget.value;
+			onChange(key === "upload" ? { upload: next, download } : { upload, download: next });
+		};
+		return (
+			<label className="field">
+				<span>{label}</span>
+				<input ref={ref} type="number" min={MINIMUM_BANDWIDTH_LIMIT_MBPS} max={MAXIMUM_BANDWIDTH_LIMIT_MBPS} step={0.001} inputMode="decimal"
+					value={value === UNREADABLE_BANDWIDTH_LIMIT ? "" : value} disabled={disabled}
+					aria-invalid={shown[key] ? true : undefined} aria-describedby={shown[key] ? `${errorId} ${helpId}` : helpId}
+					onWheel={preventNumberInputWheel} onChange={change} onInput={change} />
+			</label>
+		);
+	};
+	return (
+		<div className="vault-bandwidth-limits">
+			<div className="form-grid two">
+				{field("upload", t("ui.pages.protect.upload.bandwidth.limit.mbps"), upload, uploadInput)}
+				{field("download", t("ui.pages.protect.download.bandwidth.limit.mbps"), download, downloadInput)}
+			</div>
+			<small id={helpId} className="hint">{t("ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data")}</small>
+			{(shown.upload || shown.download) && <small id={errorId} className="inline-error" role="alert">{t("ui.pages.protect.bandwidth.limit.too.small")}</small>}
 		</div>
 	);
 }
@@ -2993,10 +3166,18 @@ export default function Protect() {
 	const rcloneAuthSessionsOnUnmount = useRef<string[]>([]);
 	const [dormantJobs, setDormantJobs] = useState<DormantRecoveryJob[]>([]);
 	const [dormantBusy, setDormantBusy] = useState("");
-	const [vaultInitialSchedules, setVaultInitialSchedules] = useState<{ checkSchedule: string; maintenanceSchedule: string; concurrencyMode: VaultForm["concurrencyMode"]; autoUnlock: boolean; objectLock: ObjectLockSettings } | null>(null);
+	const [vaultInitialSchedules, setVaultInitialSchedules] = useState<{ checkSchedule: string; maintenanceSchedule: string; concurrencyMode: VaultForm["concurrencyMode"]; autoUnlock: boolean; objectLock: ObjectLockSettings; uploadLimit: string; downloadLimit: string } | null>(null);
     const [checkSchedule, setCheckSchedule] = useState("manual");
     const [maintenanceSchedule, setMaintenanceSchedule] = useState("weekly");
 	const [concurrencyMode, setConcurrencyMode] = useState<VaultForm["concurrencyMode"]>("native");
+	const [bandwidthLimits, setBandwidthLimits] = useState({ upload: "", download: "" });
+	// One count for the create, connect and settings forms; each limit field
+	// compares it with the count it saw when it appeared (BandwidthLimitFields).
+	const [bandwidthRefusals, setBandwidthRefusals] = useState(0);
+	const refuseBandwidthLimits = () => {
+		setBandwidthRefusals((count) => count + 1);
+		toast("error", t("ui.pages.protect.bandwidth.limit.too.small"));
+	};
 	const [autoUnlock, setAutoUnlock] = useState(true);
 	const [objectLock, setObjectLock] = useState<ObjectLockSettings>(emptyObjectLock());
     const [toolBusy, setToolBusy] = useState("");
@@ -3031,7 +3212,7 @@ export default function Protect() {
 	const connectSubmissionGeneration = useRef(0);
 	const connectPreviewController = useRef<AbortController | null>(null);
 	const connectReviewedStorage = useRef<ExistingVaultStorageInput | null>(null);
-	const connectPreviewBaseFields = useRef<Pick<VaultForm, "name" | "description" | "checkSchedule" | "maintenanceSchedule" | "concurrencyMode"> | null>(null);
+	const connectPreviewBaseFields = useRef<Pick<VaultForm, "name" | "description" | "checkSchedule" | "maintenanceSchedule" | "concurrencyMode" | "uploadLimit" | "downloadLimit"> | null>(null);
 	const vaultSettingsSession = useRef(0);
 	const vaultSettingsOwner = useRef("");
 	const vaultOwnershipRequest = useRef(0);
@@ -3366,12 +3547,27 @@ export default function Protect() {
 	// top, so a jobs list arriving after the scroll would push Vaults down
 	// and leave the page short of it. Neither list goes back to null, so this
 	// scrolls once per visit.
+	//
+	// The top bar is sticky and stays over the page, so a plain scrollIntoView
+	// would put the section's heading and add button underneath it. The section
+	// gets a scroll-margin-top of the bar's height plus some room right before
+	// the scroll. The height is measured here rather than fixed in the CSS
+	// because the bar is 64 px tall on wide windows but wraps onto more lines
+	// on narrow ones (about 143 px at 400 px wide), so a fixed margin would
+	// still hide the heading there. Without a bar the scroll behaves as a plain
+	// scrollIntoView.
 	const listsLoaded = repos !== null && jobs !== null;
 	useEffect(() => {
 		if (!listsLoaded) return;
 		const target = window.location.hash.slice(1);
         if (target) {
-            window.requestAnimationFrame(() => document.getElementById(target)?.scrollIntoView());
+            window.requestAnimationFrame(() => {
+                const section = document.getElementById(target);
+                if (!section) return;
+                const topbar = document.querySelector<HTMLElement>(".topbar");
+                if (topbar) section.style.scrollMarginTop = `${topbar.getBoundingClientRect().height + 24}px`;
+                section.scrollIntoView();
+            });
         }
 	}, [listsLoaded]);
 
@@ -4468,6 +4664,12 @@ export default function Protect() {
             toast("error", t("ui.protect.passwordsDoNotMatch"));
             return;
         }
+		const uploadLimitBytesPerSecond = bandwidthLimitBytes(vaultForm.uploadLimit);
+		const downloadLimitBytesPerSecond = bandwidthLimitBytes(vaultForm.downloadLimit);
+		if (uploadLimitBytesPerSecond === null || downloadLimitBytesPerSecond === null) {
+			refuseBandwidthLimits();
+			return;
+		}
 			const payload = {
 				engine: vaultForm.engine,
 			connector: vaultForm.connector,
@@ -4485,6 +4687,8 @@ export default function Protect() {
 				concurrencyMode: vaultForm.concurrencyMode,
 				objectLock: vaultForm.objectLock,
 				eccOverheadPercent: vaultForm.eccOverheadPercent,
+				uploadLimitBytesPerSecond,
+				downloadLimitBytesPerSecond,
 				...(retryCreationIntentId ? { creationIntentId: retryCreationIntentId } : {}),
 			};
 		const owner = { session: vaultCreateSession.current, generation: ++vaultCreateSubmissionGeneration.current };
@@ -4602,6 +4806,8 @@ export default function Protect() {
 			checkSchedule: submittedForm.checkSchedule,
 			maintenanceSchedule: submittedForm.maintenanceSchedule,
 			concurrencyMode: submittedForm.concurrencyMode,
+			uploadLimit: submittedForm.uploadLimit,
+			downloadLimit: submittedForm.downloadLimit,
 		};
 		if (refiningProfile) {
 			// Refinement reads only the selected protected profile. Keep the first
@@ -4676,6 +4882,8 @@ export default function Protect() {
 					checkSchedule: preview.existingVault!.checkSchedule,
 					maintenanceSchedule: preview.existingVault!.maintenanceSchedule,
 					concurrencyMode: preview.existingVault!.concurrencyMode,
+					uploadLimit: bandwidthLimitText(preview.existingVault!.uploadLimitBytesPerSecond),
+					downloadLimit: bandwidthLimitText(preview.existingVault!.downloadLimitBytesPerSecond),
 					objectLock: preview.objectLock ?? current.objectLock,
 				}));
 				setConnectProfileUUID(preview.profile?.profile_uuid ?? "");
@@ -4720,7 +4928,8 @@ export default function Protect() {
 					? rcloneVaultNameConflict(storage.connector, rcloneName)
 					: availableName === importedName ? "" :
 						t("ui.protect.importedVaultNameChanged", { before: importedName, after: availableName }));
-				setConnectForm((current) => ({ ...current, name: availableName, description: preview.profile!.vaultPreferences.description, checkSchedule: current.coldStorage ? "manual" : preview.rootIntegritySchedule ?? "manual", maintenanceSchedule: preview.rootMaintenanceSchedule ?? "manual", concurrencyMode: preview.profile!.vaultPreferences.concurrencyMode }));
+				setConnectForm((current) => ({ ...current, name: availableName, description: preview.profile!.vaultPreferences.description, checkSchedule: current.coldStorage ? "manual" : preview.rootIntegritySchedule ?? "manual", maintenanceSchedule: preview.rootMaintenanceSchedule ?? "manual", concurrencyMode: preview.profile!.vaultPreferences.concurrencyMode,
+					uploadLimit: bandwidthLimitText(preview.profile!.vaultPreferences.uploadLimitBytesPerSecond), downloadLimit: bandwidthLimitText(preview.profile!.vaultPreferences.downloadLimitBytesPerSecond) }));
 			} else if (chooseJoin && !localAttachmentBecameAuthoritative) {
 				const initial = connectPreviewBaseFields.current ?? reviewedBaseFields;
 				const refreshedInitial = {
@@ -4924,6 +5133,12 @@ export default function Protect() {
 			toast("error", t("ui.protect.reviewExistingVaultUpdate"));
 			return;
 		}
+		const uploadLimitBytesPerSecond = bandwidthLimitBytes(connectForm.uploadLimit);
+		const downloadLimitBytesPerSecond = bandwidthLimitBytes(connectForm.downloadLimit);
+		if (uploadLimitBytesPerSecond === null || downloadLimitBytesPerSecond === null) {
+			refuseBandwidthLimits();
+			return;
+		}
 		// The profile and owner controls explain the transfer, and the final Connect
 		// vault click confirms it. Don't add a browser confirmation here; it would
 		// only repeat those choices, and the backend still revalidates the
@@ -4964,6 +5179,10 @@ export default function Protect() {
 				checkSchedule: checkScheduleForSubmission,
 				maintenanceSchedule: maintenanceScheduleForSubmission,
 				concurrencyMode: connectForm.concurrencyMode,
+				// The server compares the reviewed limits with the request's own,
+				// so they have to be the same values.
+				uploadLimitBytesPerSecond,
+				downloadLimitBytesPerSecond,
 			} : undefined,
 				rcloneAuthSessionId: connectRcloneAuth?.sessionId,
 				mode: preview.mode, digest: preview.digest,
@@ -4972,6 +5191,8 @@ export default function Protect() {
 			name: vaultName, description: connectForm.description.trim(), checkSchedule: checkScheduleForSubmission, maintenanceSchedule: maintenanceScheduleForSubmission,
 			concurrencyMode: connectForm.concurrencyMode,
 			objectLock: connectForm.objectLock,
+			uploadLimitBytesPerSecond,
+			downloadLimitBytesPerSecond,
 		};
 		const session = connectPreviewSession.current;
 		const submission = ++connectSubmissionGeneration.current;
@@ -5091,10 +5312,13 @@ export default function Protect() {
 			concurrencyMode: repo.concurrencyMode || "native",
 			autoUnlock: repo.autoUnlock !== false,
 			objectLock: repo.objectLock ?? emptyObjectLock(),
+			uploadLimit: bandwidthLimitText(repo.uploadLimitBytesPerSecond),
+			downloadLimit: bandwidthLimitText(repo.downloadLimitBytesPerSecond),
         };
         setCheckSchedule(schedules.checkSchedule);
         setMaintenanceSchedule(schedules.maintenanceSchedule);
 		setConcurrencyMode(compatibleConcurrencyMode(repo.connector, schedules.concurrencyMode));
+		setBandwidthLimits({ upload: schedules.uploadLimit, download: schedules.downloadLimit });
 		setAutoUnlock(schedules.autoUnlock);
 		setObjectLock(schedules.objectLock);
         setVaultInitialSchedules(schedules);
@@ -5160,6 +5384,8 @@ export default function Protect() {
 				maintenanceSchedule: fields.maintenanceSchedule || "weekly",
 				concurrencyMode: fields.concurrencyMode || "native",
 				objectLock: fields.objectLock ?? emptyObjectLock(),
+				uploadLimit: bandwidthLimitText(fields.uploadLimitBytesPerSecond),
+				downloadLimit: bandwidthLimitText(fields.downloadLimitBytesPerSecond),
 			});
 			// Only values represented by ordinary Connect existing vault inputs are
 			// prefilled. pendingLocation and hidden options would change what Check
@@ -5209,6 +5435,9 @@ export default function Protect() {
 		checkSchedule !== vaultInitialSchedules.checkSchedule ||
 		maintenanceSchedule !== vaultInitialSchedules.maintenanceSchedule ||
 		concurrencyMode !== vaultInitialSchedules.concurrencyMode ||
+		// Compared as bytes, so "10" and "10.0" are no change.
+		bandwidthLimitBytes(bandwidthLimits.upload) !== bandwidthLimitBytes(vaultInitialSchedules.uploadLimit) ||
+		bandwidthLimitBytes(bandwidthLimits.download) !== bandwidthLimitBytes(vaultInitialSchedules.downloadLimit) ||
 		autoUnlock !== vaultInitialSchedules.autoUnlock ||
 		JSON.stringify(objectLock) !== JSON.stringify(vaultInitialSchedules.objectLock)
 	));
@@ -5299,6 +5528,7 @@ export default function Protect() {
 			setCheckSchedule(vaultInitialSchedules.checkSchedule);
 			setMaintenanceSchedule(vaultInitialSchedules.maintenanceSchedule);
 			setConcurrencyMode(compatibleConcurrencyMode(vaultSettings.connector, vaultInitialSchedules.concurrencyMode));
+			setBandwidthLimits({ upload: vaultInitialSchedules.uploadLimit, download: vaultInitialSchedules.downloadLimit });
 			setAutoUnlock(vaultInitialSchedules.autoUnlock);
 			setObjectLock(vaultInitialSchedules.objectLock);
 			setClosePrompt(null);
@@ -5337,6 +5567,12 @@ export default function Protect() {
 		const repositoryId = vaultSettings.id;
 		const repositoryName = vaultSettings.name;
 		if (!validObjectLockSettings(objectLock, maintenanceSchedule, true, vaultSettings.objectLock)) return false;
+		const uploadLimitBytesPerSecond = bandwidthLimitBytes(bandwidthLimits.upload);
+		const downloadLimitBytesPerSecond = bandwidthLimitBytes(bandwidthLimits.download);
+		if (uploadLimitBytesPerSecond === null || downloadLimitBytesPerSecond === null) {
+			refuseBandwidthLimits();
+			return false;
+		}
 		const payload: VaultSettingsPayload = {
 				repositoryId,
                 checkSchedule,
@@ -5344,6 +5580,11 @@ export default function Protect() {
 				concurrencyMode,
 				autoUnlock,
 				objectLock,
+				// Both limits are always sent, 0 for an empty field. The server
+				// reads a limit left out as "keep the saved one", so leaving out
+				// an emptied field would never clear its limit.
+				uploadLimitBytesPerSecond,
+				downloadLimitBytesPerSecond,
 				...(vaultOwnershipPresentation !== "owner" ? { profilePreferencesOnly: true } : {}),
 		};
 		const currentMutation = vaultMutationSnapshot[repositoryId];
@@ -5493,6 +5734,9 @@ export default function Protect() {
 			// A pending creation saved before error correction was offered
 			// has no value, which is off.
 			eccOverheadPercent: intent.eccOverheadPercent ?? 0,
+			// A retry has to ask for the limits the creation was prepared with.
+			uploadLimit: bandwidthLimitText(intent.uploadLimitBytesPerSecond),
+			downloadLimit: bandwidthLimitText(intent.downloadLimitBytesPerSecond),
 		});
 		openVaultCreate(form);
 		setRetryCreationIntentId(intent.id);
@@ -5695,6 +5939,17 @@ export default function Protect() {
 	const [existingVaultLocationBefore, existingVaultLocationAfter] = existingVaultSavedRcloneAddress
 		? [ltrIsolate(existingVaultSavedRcloneAddress), ltrIsolate(connectReviewedRcloneAddress)]
 		: [connectPreview?.existingVault?.location ?? "", connectReviewedLocation];
+	// A limit gets a line only when its value in bytes changes, so "8" and "8.0"
+	// are no change. A value the form would refuse gets none: the update is
+	// refused and the field says why. Both sides are shown the way a saved
+	// limit is, from bytes, with "(empty)" for no limit: the new side is the
+	// value that will be saved, not the text as typed, so "20.000" reads 20
+	// and "5.0001" reads 5.000104 (625,013 bytes per second).
+	const existingVaultLimitChange = (saved: number | undefined, typed: string, line: (values: { before: string; after: string }) => string) => {
+		const bytes = bandwidthLimitBytes(typed);
+		if (bytes === null || bytes === (saved ?? 0)) return [];
+		return [line({ before: bandwidthLimitText(saved) || t("ui.protect.emptyReview"), after: bandwidthLimitText(bytes) || t("ui.protect.emptyReview") })];
+	};
 	const existingVaultUpdateChanges = connectPreview?.existingVault ? [
 		...[existingVaultLocationBefore !== existingVaultLocationAfter
 			? t("ui.protect.locationChangeReview", { before: existingVaultLocationBefore, after: existingVaultLocationAfter }) : t("ui.protect.locationUnchangedReview")],
@@ -5704,6 +5959,8 @@ export default function Protect() {
 		...(connectPreview.existingVault.checkSchedule !== connectForm.checkSchedule ? [t("ui.protect.integrityChangeReview", { before: connectPreview.existingVault.checkSchedule, after: connectForm.checkSchedule })] : []),
 		...(connectPreview.existingVault.maintenanceSchedule !== connectForm.maintenanceSchedule ? [t("ui.protect.maintenanceChangeReview", { before: connectPreview.existingVault.maintenanceSchedule, after: connectForm.maintenanceSchedule })] : []),
 		...(connectPreview.existingVault.concurrencyMode !== connectForm.concurrencyMode ? [t("ui.protect.performanceChangeReview", { before: connectPreview.existingVault.concurrencyMode, after: connectForm.concurrencyMode })] : []),
+		...existingVaultLimitChange(connectPreview.existingVault.uploadLimitBytesPerSecond, connectForm.uploadLimit, (values) => t("ui.protect.uploadLimitChangeReview", values)),
+		...existingVaultLimitChange(connectPreview.existingVault.downloadLimitBytesPerSecond, connectForm.downloadLimit, (values) => t("ui.protect.downloadLimitChangeReview", values)),
 		t("ui.protect.credentialsChangeReview"),
 	] : [];
 	const connectUpdateReviewDigest = connectPreview?.existingVault ? JSON.stringify({
@@ -5713,6 +5970,9 @@ export default function Protect() {
 		name: connectForm.name.trim(), description: connectForm.description.trim(),
 		checkSchedule: connectForm.checkSchedule, maintenanceSchedule: connectForm.maintenanceSchedule,
 		concurrencyMode: connectForm.concurrencyMode,
+		// Bytes, like the review lines: retyping "8" as "8.0" changes neither
+		// the list nor the confirmation.
+		uploadLimit: bandwidthLimitBytes(connectForm.uploadLimit), downloadLimit: bandwidthLimitBytes(connectForm.downloadLimit),
 	}) : "";
 	const connectReviewedIntegritySchedule = connectPreview?.rootIntegritySchedule ?? connectForm.checkSchedule;
 	const connectReviewedMaintenanceSchedule = connectPreview?.rootMaintenanceSchedule ?? connectForm.maintenanceSchedule;
@@ -5729,6 +5989,27 @@ export default function Protect() {
 	// ordinary authorization Check reachable beside any saved-account retry.
 	const canCheckAnotherRcloneAccount = connectUsesRcloneSignIn;
 	const createVaultNameField = <label className="field"><span>{t("ui.pages.protect.vault.name")}</span><input aria-label={t("ui.pages.protect.vault.name")} disabled={Boolean(vaultForm.pendingLocation)} value={vaultForm.name} placeholder={t("ui.pages.protect.example.work.archive")} onChange={(event) => setVaultForm({ ...vaultForm, name: event.target.value })} /><small>{t("ui.protect.vaultNameLengthHelp", { count: MAX_VAULT_NAME_CODE_POINTS })}</small></label>;
+	// Like + Vault below, + Backup job is the primary action only while its list
+	// is empty; once a job exists it steps back to a plain button. It stays
+	// disabled until there is a vault to back up to.
+	const addJobButton = (
+		<button className={`btn${jobs !== null && jobs.length === 0 ? " primary" : ""}`} disabled={!repos?.length} onClick={() => openJob()}>
+			<Icon name="plus" size={14} /> {t("ui.protect.backupJob")}
+		</button>
+	);
+	// Once the vault list has loaded empty, the disabled button explains itself
+	// with the same two texts as the empty jobs list, which can be off screen
+	// below the Vaults section. Not every browser sends hover events to a
+	// disabled button, and a disabled button can't take focus, so the tooltip
+	// sits on a span around it that can take focus and carries the button's
+	// name, as the run picker does for a disabled job. While the list is still
+	// loading the button is disabled too, but there may well be vaults, so it
+	// gets no reason then.
+	const addJobControl = repos !== null && repos.length === 0
+		? <Tooltip content={<>{t("ui.protect.addVaultFirst")}<br />{t("ui.pages.protect.jobs.need.a.vault.for.their.backup.data")}</>}>
+			<span className="add-job-disabled-tooltip" tabIndex={0} aria-label={t("ui.protect.backupJob")}>{addJobButton}</span>
+		</Tooltip>
+		: addJobButton;
 	// The Jobs and Vaults sections are built here and placed in the page below,
 	// where their order depends on whether any vault exists.
 	const jobsSection = (
@@ -5737,12 +6018,7 @@ export default function Protect() {
 	                    <h2>{t("ui.pages.protect.backup.jobs")}</h2>
 	                    <div className="job-heading-actions">
 						{(jobs?.length ?? 0) > 1 && selectedJobs.length > 0 && <span className="selection-count">{t("ui.protect.selectedCount", { count: selectedJobs.length })}</span>}
-						{/* Like + Vault below, this is the primary action only while its list
-						    is empty; once a job exists it steps back to a plain button. It
-						    stays disabled until there is a vault to back up to. */}
-						<button className={`btn${jobs !== null && jobs.length === 0 ? " primary" : ""}`} disabled={!repos?.length} onClick={() => openJob()}>
-							<Icon name="plus" size={14} /> {t("ui.protect.backupJob")}
-						</button>
+						{addJobControl}
 					</div>
 	                </div>
 	                <p className="section-copy">{t("ui.pages.protect.create.snapshots.of.your.data")}</p>
@@ -6307,7 +6583,7 @@ export default function Protect() {
 							{connectNameConflictNotice && <div className="recovery-warning recovery-fallback-message"><p>{connectNameConflictNotice}</p></div>}
 							{connectPreview.mode === "fallback" && connectPreview.objectLockEnrollmentAvailable && <ObjectLockFields form={connectForm} creation onChange={setConnectForm} />}
 							<div className="form-grid two"><label className="field"><span>{t("ui.pages.protect.vault.name")}</span><input aria-label={t("ui.pages.protect.vault.name")} disabled={connectUsesVaultFolder} value={connectForm.name} onChange={(event) => setConnectForm({ ...connectForm, name: event.target.value })} /><small>{connectUsesVaultFolder ? connectForm.connector === RCLONE_REMOTE_CONNECTOR ? t("ui.protect.rcloneRemoteNameImmutableHelp") : t("ui.protect.rcloneNameImmutableHelp", { provider: connectIntegration ? knownMessage(`ui.integration.${connectIntegration.id}.label`, connectIntegration.label) : "" }) : connectPreview.existingVault ? t("ui.protect.reviewSavedName") : t("ui.protect.nameImmutableHelp")}</small></label><label className="field"><span>{t("ui.pages.protect.description.optional")}</span><input value={connectForm.description} onChange={(event) => setConnectForm({ ...connectForm, description: event.target.value })} /></label></div>
-							<VaultCareFields form={connectForm} integrityDisabled={connectIntegrityLocked} maintenanceDisabled={connectMaintenanceLocked} integrityLockedHelp={connectIntegrityLockedHelp} maintenanceLockedHelp={connectMaintenanceLockedHelp} onChange={setConnectForm} />
+							<VaultCareFields form={connectForm} integrityDisabled={connectIntegrityLocked} maintenanceDisabled={connectMaintenanceLocked} integrityLockedHelp={connectIntegrityLockedHelp} maintenanceLockedHelp={connectMaintenanceLockedHelp} bandwidthRefusals={bandwidthRefusals} onChange={setConnectForm} />
 							{connectPreview.existingVault && <fieldset className={`connection-decision field${connectReviewedRcloneAddress ? " rclone-remote-location-review" : ""}`}>
 								<legend>{t("ui.pages.protect.exact.update.existing.vault.changes")}</legend>
 								<ul>{existingVaultUpdateChanges.map((change) => <li key={change}>{change}</li>)}</ul>
@@ -6367,7 +6643,7 @@ export default function Protect() {
 								<label className="field"><span>{t("ui.pages.protect.vault.engine")}</span><select value={vaultForm.engine} disabled={vaultForm.objectLock.enrolled || vaultForm.eccOverheadPercent > 0 || vaultForm.coldStorage || createUsesVaultFolder || Boolean(vaultForm.pendingLocation)} onChange={(event) => { const engine = event.target.value as VaultForm["engine"]; const selected = vaultStorageIntegrations.find((item) => item.id === vaultForm.connector); setVaultForm({ ...vaultForm, engine, options: integrationOptionsForEngine(selected, engine, engineCatalog, vaultForm.options), objectLock: objectLockForSelection(vaultForm.objectLock, engine, vaultForm.connector), eccOverheadPercent: eccOverheadForEngine(vaultForm.eccOverheadPercent, engine) }); }}>{engineCatalog.filter((item) => vaultForm.coldStorage ? item.id === "restic" : !createUsesVaultFolder || item.id === "restic").map((item) => <option key={item.id} value={item.id} disabled={!item.installed || !item.providers.some((provider) => provider.id === vaultForm.connector && provider.supported)}>{item.name}</option>)}</select><small>{createVaultEngineHelp(vaultForm)}</small></label>
 								{vaultForm.coldStorage && <label className="field"><span>{t("ui.pages.protect.storage.class")}</span><select value={vaultForm.archiveWriteClass} disabled={Boolean(vaultForm.pendingLocation)} onChange={(event) => setVaultForm({ ...vaultForm, archiveWriteClass: event.target.value as VaultForm["archiveWriteClass"] })}><option value="GLACIER">{t("ui.pages.protect.glacier.default", { glacier: "GLACIER" })}</option><option value="DEEP_ARCHIVE">{t("ui.pages.protect.deep.archive", { deepArchive: "DEEP_ARCHIVE" })}</option></select><small>{coldStorageArchiveClassHelp()}</small></label>}
 							{!createUsesRcloneSignIn && createOrderedOptions.filter((option) => option.advanced && !creationOptionIsCustom(vaultForm.connector, option.key)).map((option) => <IntegrationField key={option.key} connector={vaultForm.connector} option={option} value={vaultForm.options[option.key] ?? ""} disabled={creationOptionLockedForPending(vaultForm, option)} explanation={advancedCreationOptionExplanation(vaultForm.connector, option)} warning={kopiaSFTPSlowWarning(vaultForm.engine, vaultForm.connector, vaultForm.options, option.key)} onChange={(value) => setVaultForm(updateConnectorOption(vaultForm, option.key, value))} />)}
-								<VaultCareFields form={vaultForm} disabled={Boolean(vaultForm.pendingLocation)} onChange={setVaultForm} />
+								<VaultCareFields form={vaultForm} disabled={Boolean(vaultForm.pendingLocation)} bandwidthRefusals={bandwidthRefusals} onChange={setVaultForm} />
                             </div>
                         )}
                     </div>
@@ -6429,6 +6705,7 @@ export default function Protect() {
 						{(vaultOwnershipPresentation === "owner" || vaultOwnershipPresentation === "nonowner") && <label className="field"><span>{t("ui.pages.protect.space.reclamation")}</span><select value={maintenanceSchedule} disabled={vaultOwnershipPresentation !== "owner"} onChange={(event) => setMaintenanceSchedule(event.target.value)}>{careSchedules.map(([value, label]) => <option key={value} value={value} disabled={!objectLockScheduleEligible(objectLock, value)}>{label()}</option>)}</select><small>{objectLock.enrolled ? (objectLock.paused ? pausedObjectLockMaintenanceHelp() : objectLockMaintenanceHelp()) : maintenanceHelp()}</small>{vaultOwnershipPresentation === "nonowner" && <small>{t("ui.pages.protect.only.the.current.vault.owner.can.change.or.run.space.reclamation.take")}</small>}<small>{t("ui.protect.lastCareRun", { last: vaultSettings.lastMaintenance ? `${timeAgo(vaultSettings.lastMaintenance)} (${vaultSettings.lastMaintenanceStatus})` : t("ui.protect.never"), next: vaultSettings.nextMaintenance ? t("ui.protect.nextCareRun", { time: timeAgo(vaultSettings.nextMaintenance) }) : "" })}</small></label>}
 						{(vaultOwnershipPresentation === "owner" || vaultOwnershipPresentation === "nonowner") && <div className="vault-care-actions"><div className="vault-care-action"><button className="btn" disabled={vaultSettings.coldStorage || vaultOwnershipPresentation !== "owner" || Boolean(toolBusy)} onClick={() => runTool("check")}>{toolBusy === "check" && <span className="spinner" />}{t("ui.pages.protect.run.check.now")}</button></div><div className="vault-care-action"><button className="btn" disabled={vaultOwnershipPresentation !== "owner" || Boolean(toolBusy)} onClick={() => runTool("maintenance")}>{toolBusy === "maintenance" && <span className="spinner" />}{t("ui.pages.protect.run.reclamation.now")}</button></div></div>}
 						<JobSpeedField connector={vaultSettings.connector} value={concurrencyMode} onChange={(mode) => setConcurrencyMode(compatibleConcurrencyMode(vaultSettings.connector, mode))} />
+						<BandwidthLimitFields upload={bandwidthLimits.upload} download={bandwidthLimits.download} refusals={bandwidthRefusals} onChange={setBandwidthLimits} />
 					</div>
 					<ObjectLockFields
 						form={{ ...emptyVault(vaultSettingsIntegration, vaultSettings.engine), engine: vaultSettings.engine, connector: vaultSettings.connector, maintenanceSchedule, objectLock }}

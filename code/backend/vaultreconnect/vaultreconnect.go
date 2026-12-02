@@ -123,7 +123,13 @@ var workerBounds = map[string]time.Duration{
 // every minute), so more than an hour between one failure and the start of
 // the next attempt means nobody was retrying. The clock then restarts at the
 // new failure instead of counting the gap. One hour leaves room for an attempt
-// that starts a little late on top of the 30-minute delay.
+// that starts a little late on top of the 30-minute delay. There is one
+// accepted exception: while a local-folder vault's check waits on a share that
+// answered and then hangs (up to an hour per attempt, see
+// repositoryadmission's filesystemAdmissionTimeout), every profile pass waits
+// for it, so the other vaults' profile retries can be about an hour apart, and
+// another vault's 24-hour reconnect-required state and its notification can
+// come later for as long as the share hangs.
 //
 // The gap ends when the next attempt starts, before it waits for the vault
 // lock, not when it fails. Backups hold the vault lock for their whole run, so

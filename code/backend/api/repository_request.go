@@ -4,6 +4,18 @@ import (
 	"github.com/local/replicaro/models"
 )
 
+// validateRequestedBandwidthLimits refuses a bandwidth limit the forms would
+// not send: below 5 Mbps (other than 0 for no limit), above the upper
+// bound, or negative. This is stricter than what a saved profile has to meet
+// (see models.MinimumStoredBandwidthLimit), on purpose: the API floor is a
+// product choice that may change, while a saved value must stay readable.
+func validateRequestedBandwidthLimits(upload, download int64) error {
+	if err := models.ValidateRequestedBandwidthLimit("upload", upload); err != nil {
+		return err
+	}
+	return models.ValidateRequestedBandwidthLimit("download", download)
+}
+
 type CreateRepositoryRequest struct {
 	CreationIntentID     string                    `json:"creationIntentId,omitempty"`
 	Engine               string                    `json:"engine"`
@@ -24,6 +36,10 @@ type CreateRepositoryRequest struct {
 	// ECCOverheadPercent is the requested Kopia error correction overhead; 0
 	// (or the field left out) means off.
 	ECCOverheadPercent int `json:"eccOverheadPercent,omitempty"`
+	// The bandwidth limits, in whole bytes per second; 0 (or the field left
+	// out) means no limit. See validateRequestedBandwidthLimits.
+	UploadLimitBytesPerSecond   int64 `json:"uploadLimitBytesPerSecond,omitempty"`
+	DownloadLimitBytesPerSecond int64 `json:"downloadLimitBytesPerSecond,omitempty"`
 }
 
 type RepositoryScheduleRequest struct {
@@ -34,6 +50,13 @@ type RepositoryScheduleRequest struct {
 	ObjectLock             *models.ObjectLockSettings `json:"objectLock,omitempty"`
 	AutoUnlock             *bool                      `json:"autoUnlock,omitempty"`
 	ProfilePreferencesOnly bool                       `json:"profilePreferencesOnly,omitempty"`
+	// The vault's bandwidth limits on this computer, in whole bytes per
+	// second. 0 clears a limit; a field left out (or null) keeps the saved
+	// limit, like AutoUnlock and ObjectLock above. That way a save from a page
+	// that doesn't send the fields, an older one for instance, can't silently
+	// drop a limit set when the vault was created or connected.
+	UploadLimitBytesPerSecond   *int64 `json:"uploadLimitBytesPerSecond,omitempty"`
+	DownloadLimitBytesPerSecond *int64 `json:"downloadLimitBytesPerSecond,omitempty"`
 }
 
 // RestoreRequest and RestoreSelectionRequest deliberately have no operationId

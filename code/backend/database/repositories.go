@@ -68,6 +68,7 @@ const repoColumns = `
 	check_schedule, next_check, last_check, last_check_status,
 	maintenance_schedule, object_lock_json, next_maintenance, last_maintenance,
 	last_maintenance_status, concurrency_mode, auto_unlock, created_at, ecc_overhead_percent,
+	upload_limit_bytes_per_second, download_limit_bytes_per_second,
 	EXISTS (SELECT 1 FROM vault_reconnect_state s
 		WHERE s.repository_id = repositories.id AND s.reconnect_required = 1)`
 
@@ -118,6 +119,8 @@ func scanRepo(scan func(dest ...any) error) (models.Repository, error) {
 		&r.AutoUnlock,
 		&r.CreatedAt,
 		&r.ECCOverheadPercent,
+		&r.UploadLimitBytesPerSecond,
+		&r.DownloadLimitBytesPerSecond,
 		&r.ReconnectRequired,
 	)
 	if err != nil {
@@ -154,6 +157,9 @@ func scanRepo(scan func(dest ...any) error) (models.Repository, error) {
 	r.ConcurrencyMode, err = models.NormalizeConcurrencyModeForConnector(r.Connector, r.ConcurrencyMode)
 	if err != nil {
 		return r, fmt.Errorf("invalid stored concurrency mode: %w", err)
+	}
+	if err := validateStoredBandwidthLimits(r.UploadLimitBytesPerSecond, r.DownloadLimitBytesPerSecond); err != nil {
+		return r, err
 	}
 	if normalized, normalizeErr := models.NormalizeColdStorage(r.Engine, r.Connector, r.ColdStorage, r.ArchiveWriteClass); normalizeErr != nil || normalized != r.ArchiveWriteClass {
 		if normalizeErr != nil {
@@ -837,17 +843,23 @@ func UpdateRepositorySettings(db *sql.DB, id, checkSchedule, maintenanceSchedule
 	if err != nil {
 		return err
 	}
-	return updateRepositorySettings(db, id, checkSchedule, maintenanceSchedule, repo.ConcurrencyMode, autoUnlock, nil)
+	return updateRepositorySettings(db, id, checkSchedule, maintenanceSchedule, repo.ConcurrencyMode,
+		repo.UploadLimitBytesPerSecond, repo.DownloadLimitBytesPerSecond, autoUnlock, nil)
 }
 
-func UpdateRepositorySettingsWithObjectLockAndConcurrency(db *sql.DB, id, checkSchedule, maintenanceSchedule, concurrencyMode string, autoUnlock bool, objectLock models.ObjectLockSettings) error {
-	return updateRepositorySettings(db, id, checkSchedule, maintenanceSchedule, concurrencyMode, autoUnlock, &objectLock)
+func UpdateRepositorySettingsWithObjectLockAndConcurrency(db *sql.DB, id, checkSchedule, maintenanceSchedule, concurrencyMode string, uploadLimit, downloadLimit int64, autoUnlock bool, objectLock models.ObjectLockSettings) error {
+	return updateRepositorySettings(db, id, checkSchedule, maintenanceSchedule, concurrencyMode, uploadLimit, downloadLimit, autoUnlock, &objectLock)
 }
 
-// UpdateRepositoryLocalPreferences changes only profile-owned settings. In
-// particular, it must not echo schedules from an earlier API read: an owner
-// loss may have disabled integrity between that read and this write.
-func UpdateRepositoryLocalPreferences(db *sql.DB, id, concurrencyMode string, autoUnlock bool) error {
+// UpdateRepositoryLocalPreferences changes only profile-owned settings: the
+// concurrency mode, the bandwidth limits (bytes per second, 0 for none) and
+// auto-unlock. In particular, it must not echo schedules from an earlier API
+// read: an owner loss may have disabled integrity between that read and this
+// write.
+func UpdateRepositoryLocalPreferences(db *sql.DB, id, concurrencyMode string, uploadLimit, downloadLimit int64, autoUnlock bool) error {
+	if err := validateStoredBandwidthLimits(uploadLimit, downloadLimit); err != nil {
+		return err
+	}
 	tx, err := db.Begin()
 	if err != nil {
 		return err
@@ -864,7 +876,8 @@ func UpdateRepositoryLocalPreferences(db *sql.DB, id, concurrencyMode string, au
 	if err != nil {
 		return err
 	}
-	result, err := tx.Exec(`UPDATE repositories SET concurrency_mode=?,auto_unlock=? WHERE id=?`, concurrencyMode, autoUnlock, id)
+	result, err := tx.Exec(`UPDATE repositories SET concurrency_mode=?,upload_limit_bytes_per_second=?,download_limit_bytes_per_second=?,auto_unlock=? WHERE id=?`,
+		concurrencyMode, uploadLimit, downloadLimit, autoUnlock, id)
 	if err != nil {
 		return err
 	}
@@ -949,11 +962,14 @@ func AdoptRepositoryVaultCare(db *sql.DB, id, checkSchedule, maintenanceSchedule
 	return tx.Commit()
 }
 
-func updateRepositorySettings(db *sql.DB, id, checkSchedule, maintenanceSchedule, concurrencyMode string, autoUnlock bool, requestedObjectLock *models.ObjectLockSettings) error {
+func updateRepositorySettings(db *sql.DB, id, checkSchedule, maintenanceSchedule, concurrencyMode string, uploadLimit, downloadLimit int64, autoUnlock bool, requestedObjectLock *models.ObjectLockSettings) error {
 	// Vault-care schedules are independent from backup-target execution, so
 	// editing them remains safe while a backup for this vault is active.
 	if !ValidSchedule(checkSchedule) || !ValidSchedule(maintenanceSchedule) {
 		return fmt.Errorf("invalid repository task schedule")
+	}
+	if err := validateStoredBandwidthLimits(uploadLimit, downloadLimit); err != nil {
+		return err
 	}
 	tx, err := db.Begin()
 	if err != nil {
@@ -1005,9 +1021,11 @@ func updateRepositorySettings(db *sql.DB, id, checkSchedule, maintenanceSchedule
 	now := time.Now()
 	result, err := tx.Exec(
 		`UPDATE repositories SET check_schedule = ?, next_check = ?,
-		 maintenance_schedule = ?, object_lock_json = ?, next_maintenance = ?, concurrency_mode = ?, auto_unlock = ? WHERE id = ?`,
+		 maintenance_schedule = ?, object_lock_json = ?, next_maintenance = ?, concurrency_mode = ?,
+		 upload_limit_bytes_per_second = ?, download_limit_bytes_per_second = ?, auto_unlock = ? WHERE id = ?`,
 		checkSchedule, NextRunFrom(checkSchedule, now),
-		maintenanceSchedule, string(objectLockJSON), NextRunFrom(maintenanceSchedule, now), concurrencyMode, autoUnlock, id,
+		maintenanceSchedule, string(objectLockJSON), NextRunFrom(maintenanceSchedule, now), concurrencyMode,
+		uploadLimit, downloadLimit, autoUnlock, id,
 	)
 	if err != nil {
 		return err
@@ -1116,4 +1134,14 @@ func DeferRepositoryTask(db *sql.DB, id, operation, expectedDue string, next tim
 	_, err := db.Exec(`UPDATE repositories SET `+column+`=? WHERE id=? AND `+column+`=?`,
 		next.Format(time.RFC3339), id, expectedDue)
 	return err
+}
+
+// validateStoredBandwidthLimits checks a vault's saved bandwidth limits against
+// the loose stored floor (models.ValidateStoredBandwidthLimit). The API checks
+// a newly entered value against the stricter form minimum before it gets here.
+func validateStoredBandwidthLimits(upload, download int64) error {
+	if err := models.ValidateStoredBandwidthLimit("upload", upload); err != nil {
+		return err
+	}
+	return models.ValidateStoredBandwidthLimit("download", download)
 }

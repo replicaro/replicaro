@@ -787,6 +787,12 @@ function VaultFileHistory({
 		setMetadataPaused(false);
 		setMetadataStage("queued");
 		setCompleteHeaderListing(action === "force");
+		// The error line belongs to the load or search that failed. A new load
+		// (first load, Refresh, Retry or the automatic follow-up for a dirty
+		// generation) replaces the catalog and drops search results just below,
+		// so an older message would otherwise sit above a list that loaded fine.
+		// If this load fails too, its catch sets its own message.
+		setError("");
 		setResults(null);
 		setMatchesVisible(false);
 		setSelectedItems({});

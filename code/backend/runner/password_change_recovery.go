@@ -80,10 +80,12 @@ const vaultPasswordMaximumReruns = 3
 // vaultPasswordRetryFenceWait bounds how long a Retry waits for an earlier
 // native password command that still runs (for example one a crashed
 // Replicaro left behind on Linux, where the password commands don't end with
-// Replicaro). Five minutes is far longer than either command takes, and
-// short enough that a Retry doesn't look stuck. Startup recovery waits up to
-// its own 30-minute bound instead.
-var vaultPasswordRetryFenceWait = 5 * time.Minute
+// Replicaro). That command is never stopped; the wait only decides how long
+// the Retry shows as running before it reports that the command is still
+// there. The command opens the vault first, and with a download limit on the
+// vault that open alone can take minutes, so the wait is an hour, the same as
+// startup recovery's bound (startup waits up to that bound instead).
+var vaultPasswordRetryFenceWait = 60 * time.Minute
 
 // vaultPasswordFenceWaitInterval is how often a waiting recovery looks at the
 // fence again.

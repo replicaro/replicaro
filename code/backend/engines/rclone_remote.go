@@ -627,14 +627,14 @@ func PreflightRcloneRemote(ctx context.Context, options map[string]string) error
 // directly, and on a hung network share (a mapped drive, or a home or AppData
 // folder redirected to a server) they can block for minutes and can't be
 // cancelled; the call is then left to finish in its goroutine, as the folder
-// picker does. The bound is longer than the minute rclone listremotes gets on
-// its own, so a slow rclone still reports its own failure first. A variable
-// only so tests can shorten it.
-var rcloneRemoteCheckTimeout = 90 * time.Second
+// picker does. The bound is longer than the two minutes rclone listremotes
+// gets on its own, so a slow rclone still reports its own failure first; keep
+// it longer if either value changes. A variable only so tests can shorten it.
+var rcloneRemoteCheckTimeout = 180 * time.Second
 
 // rcloneRemoteConfigNotResponding is the error for a config file that didn't
 // answer in time, whether the file checks hit rcloneRemoteCheckTimeout or
-// rclone's own read of the file hit its one-minute limit. The message names no
+// rclone's own read of the file hit its two-minute limit. The message names no
 // time because it covers both.
 func rcloneRemoteConfigNotResponding(configFile string) *RcloneRemoteError {
 	return &RcloneRemoteError{
@@ -687,7 +687,7 @@ func listRcloneRemotesUnbounded(ctx context.Context, options map[string]string) 
 	// remote named like the sidecar would be listed once, as the sidecar.
 	output, err := runRcloneRemoteList(ctx, binary,
 		[]string{"listremotes", "--json", "--config", configFile, "--log-level", "ERROR"},
-		env, time.Minute, RcloneComponentID)
+		env, 2*time.Minute, RcloneComponentID)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr

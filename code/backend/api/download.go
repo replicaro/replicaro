@@ -56,8 +56,14 @@ var (
 	// downloadStallLimit ends a download that sent nothing for this long: the
 	// browser paused it or stopped reading, the network vanished, or the
 	// engine wrote nothing. It keeps a stuck download from holding the vault
-	// lock, and with it backups, indefinitely.
-	downloadStallLimit = 10 * time.Minute
+	// lock, and with it backups, indefinitely. It is an hour because the
+	// engine can legitimately write nothing for minutes: with a download
+	// limit on the vault, opening the vault and reading its index come first
+	// and are slowed too (Kopia's limiter reserves 20 MB per index blob it
+	// reads with an empty cache). The cost is that a download paused in the
+	// browser and forgotten holds the vault lock for up to an hour. The
+	// failure message prints this value.
+	downloadStallLimit = 60 * time.Minute
 	// downloadNativeFile runs the engine's download command; tests replace it.
 	downloadNativeFile = engines.DownloadFile
 )

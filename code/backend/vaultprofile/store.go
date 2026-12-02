@@ -440,7 +440,7 @@ func (s Store) session(ctx context.Context) (session *storeSession, err error) {
 	output, err := runStoreRclone(
 		ctx, configBinding, binary,
 		[]string{"obscure", "-", "--config", configPath}, rcloneRemoteEnv,
-		s.Repository.Passphrase+"\n", time.Minute, "rclone",
+		s.Repository.Passphrase+"\n", 2*time.Minute, "rclone",
 	)
 	if err != nil {
 		return nil, fmt.Errorf("prepare encrypted vault profile access: %w", err)
@@ -458,7 +458,7 @@ func (s Store) session(ctx context.Context) (session *storeSession, err error) {
 		value, obscureErr := runStoreRclone(
 			ctx, configBinding, binary,
 			[]string{"obscure", "-", "--config", configPath}, nil,
-			raw+"\n", time.Minute, "rclone",
+			raw+"\n", 2*time.Minute, "rclone",
 		)
 		if obscureErr != nil {
 			return nil, fmt.Errorf("prepare connector credential: %w", obscureErr)
@@ -613,9 +613,13 @@ func (s *storeSession) runWithInput(ctx context.Context, timingLabel, input stri
 	ctx = command.ContextWithPrivateFailureRedactions(ctx, s.classifierRedactions())
 	ctx = command.ContextWithStorageFullMarkers(ctx, engines.StorageFullMarkers(s.repository.Connector))
 	args = append(args, "--config", s.config, "--log-level", "ERROR")
+	// One limit for every sidecar command, the vault-root listing at create
+	// and connect included. It only has to end a command stuck on storage that
+	// stopped answering; the cost of a longer value is that such a command
+	// holds up its operation for that long.
 	return runStoreRclone(
 		ctx, s.configBinding, s.binary, args, s.env, input,
-		10*time.Minute, "rclone",
+		20*time.Minute, "rclone",
 	)
 }
 
@@ -1449,8 +1453,12 @@ func (s Store) ensureExpectedCurrent(ctx context.Context, session *storeSession,
 	return nil
 }
 
+// cleanupProfileObject tries once to delete a pending object a publication
+// left, even when the caller was cancelled, and ignores a failure. The bound
+// keeps that try short because the caller waits for it; a longer value only
+// helps slow storage at the cost of a longer wait when storage hangs.
 func cleanupProfileObject(parent context.Context, session *storeSession, name string) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), 40*time.Second)
 	defer cancel()
 	_, _ = session.run(ctx, "deletefile", sidecarRemote+name)
 }

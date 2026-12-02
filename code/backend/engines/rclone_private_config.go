@@ -148,7 +148,7 @@ func touchRcloneVaultSidecarConfig(
 		[]string{"config", "touch", "--config", config,
 			"--cache-dir", cache, "--temp-dir", temporary,
 			"--log-level", "ERROR"},
-		nil, "", time.Minute, RcloneComponentID,
+		nil, "", 2*time.Minute, RcloneComponentID,
 	); err != nil {
 		return nil, err
 	}

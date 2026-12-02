@@ -3,6 +3,7 @@ import type {
     JobSourceUpdateResult,
     DashboardStats,
     DashboardIssues,
+    DashboardSearch,
     DashboardTimeline,
     DashboardTimelineFilter,
     EngineInfo,
@@ -306,11 +307,17 @@ export const getPlatform = () => request<PlatformInfo>("/api/platform");
 export const markDashboardIssuesReviewed = () =>
     post<DashboardStats>("/api/dashboard/issues/review");
 
-export const getDashboardIssues = (limit = 10, cursor = "") =>
-    request<DashboardIssues>(`/api/dashboard/issues?limit=${limit}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`);
+// The search text goes in "search" and each operation kind in its own "kind"
+// parameter; no search adds nothing to the address.
+const dashboardSearchQuery = (search: DashboardSearch | null) => search
+    ? `&search=${encodeURIComponent(search.text)}${search.kinds.map((kind) => `&kind=${encodeURIComponent(kind)}`).join("")}`
+    : "";
 
-export const getDashboardTimeline = (filter: DashboardTimelineFilter, cursor = "") =>
-    request<DashboardTimeline>(`/api/dashboard/timeline?filter=${filter}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`);
+export const getDashboardIssues = (limit = 10, cursor = "", search: DashboardSearch | null = null) =>
+    request<DashboardIssues>(`/api/dashboard/issues?limit=${limit}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}${dashboardSearchQuery(search)}`);
+
+export const getDashboardTimeline = (filter: DashboardTimelineFilter, cursor = "", search: DashboardSearch | null = null) =>
+    request<DashboardTimeline>(`/api/dashboard/timeline?filter=${filter}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}${dashboardSearchQuery(search)}`);
 
 // The newest operation of each vault, of any kind and status or, with kind,
 // of that kind only.
@@ -390,6 +397,9 @@ export interface CreateRepositoryInput {
 	objectLock: ObjectLockSettings;
 	// Requested Kopia error correction overhead; absent or 0 is off.
 	eccOverheadPercent?: number;
+	// Bandwidth limits in whole bytes per second; absent or 0 is no limit.
+	uploadLimitBytesPerSecond?: number;
+	downloadLimitBytesPerSecond?: number;
 }
 
 export interface ProfileMutationResult {
@@ -451,6 +461,10 @@ export interface RepositoryCreationIntent {
 	objectLock?: ObjectLockSettings;
 	// Requested Kopia error correction overhead; absent or 0 is off.
 	eccOverheadPercent?: number;
+	// The bandwidth limits the creation was prepared with, in bytes per
+	// second (0 for none). A retry has to send the same values.
+	uploadLimitBytesPerSecond?: number;
+	downloadLimitBytesPerSecond?: number;
 	canonicalIdentity: string;
 	reviewedOptions?: Record<string, string>;
 	phase: "prepared" | "native_started" | "native_ready";
@@ -489,6 +503,9 @@ export interface RepositoryReconnectFields extends ExistingVaultStorageInput {
 	maintenanceSchedule: string;
 	concurrencyMode: "reduced" | "native" | "increased" | "maximum";
 	objectLock: ObjectLockSettings;
+	// The saved bandwidth limits in bytes per second, 0 for none.
+	uploadLimitBytesPerSecond?: number;
+	downloadLimitBytesPerSecond?: number;
 }
 
 export interface RcloneAuthStatus {
@@ -708,6 +725,10 @@ export const updateRepositorySchedules = (input: {
 	autoUnlock: boolean;
 	objectLock: ObjectLockSettings;
 	profilePreferencesOnly?: boolean;
+	// Whole bytes per second, 0 to clear a limit. The server keeps the saved
+	// limit for a field that is left out, so the settings form sends both.
+	uploadLimitBytesPerSecond: number;
+	downloadLimitBytesPerSecond: number;
 }) => post<TrackedOperationStart>("/api/repository/schedules", input, "PUT");
 
 /* ------------------------------------------------------------------ */

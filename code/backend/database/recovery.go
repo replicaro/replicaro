@@ -75,6 +75,11 @@ type reservedConnectionRepository struct {
 	AttachmentGeneration               int64
 	NativeRepositoryID                 string
 	CreatedAt                          time.Time
+	// Left out of the stored payload when there is no limit, so a pending
+	// connection without limits has exactly the payload it had before limits
+	// existed. Keep the tags in step with api.connectionIntentRepository.
+	UploadLimitBytesPerSecond   int64 `json:",omitempty"`
+	DownloadLimitBytesPerSecond int64 `json:",omitempty"`
 }
 
 type reservedConnectionPayload struct {
@@ -266,6 +271,7 @@ func verifyReservedRecoveryAttachment(tx *sql.Tx, parent RepositoryConnectionInt
 		AutoUnlock:      repo.AutoUnlock, ObjectLock: repo.ObjectLock,
 		ProfileUUID: repo.ProfileUUID, AttachmentGeneration: repo.AttachmentGeneration,
 		NativeRepositoryID: repo.NativeRepositoryID, CreatedAt: repo.CreatedAt,
+		UploadLimitBytesPerSecond: repo.UploadLimitBytesPerSecond, DownloadLimitBytesPerSecond: repo.DownloadLimitBytesPerSecond,
 	}
 	if !sameCanonicalJSON(reserved.Repository, actualRepository) {
 		return fmt.Errorf("repository connection repository differs from its reserved payload")
@@ -634,6 +640,9 @@ func AttachRecoveredRepository(
 	if err != nil {
 		return "", nil, err
 	}
+	if err := validateStoredBandwidthLimits(repo.UploadLimitBytesPerSecond, repo.DownloadLimitBytesPerSecond); err != nil {
+		return "", nil, err
+	}
 	now := time.Now().UTC()
 	createdAt := repo.CreatedAt
 	if createdAt.IsZero() {
@@ -646,12 +655,13 @@ func AttachRecoveredRepository(
 	_, err = tx.Exec(`INSERT INTO repositories
 		(id, name, engine, connector, cold_storage, archive_write_class, location, canonical_identity,
 		 storage_identity_version, storage_identity_key, storage_identity_json, description, passphrase,
-		 connector_options, native_repository_id, profile_uuid, attachment_generation, metadata_cache_binding, check_schedule, next_check, maintenance_schedule, object_lock_json, next_maintenance, concurrency_mode, auto_unlock, created_at, ecc_overhead_percent)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, repo.ID, strings.TrimSpace(repo.Name),
+		 connector_options, native_repository_id, profile_uuid, attachment_generation, metadata_cache_binding, check_schedule, next_check, maintenance_schedule, object_lock_json, next_maintenance, concurrency_mode, auto_unlock, created_at, ecc_overhead_percent,
+		 upload_limit_bytes_per_second, download_limit_bytes_per_second)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, repo.ID, strings.TrimSpace(repo.Name),
 		repo.Engine, repo.Connector, repo.ColdStorage, repo.ArchiveWriteClass, repo.Location, identity,
 		storageVersion, storageKey, storageJSON, repo.Description, encodedPassphrase,
 		optionsJSON, repo.NativeRepositoryID, repo.ProfileUUID, repo.AttachmentGeneration, uuid.NewString(), check, NextRunFrom(check, now), maintenance, objectLockJSON, NextRunFrom(maintenance, now), concurrencyMode, repo.AutoUnlock, createdAt,
-		repo.ECCOverheadPercent)
+		repo.ECCOverheadPercent, repo.UploadLimitBytesPerSecond, repo.DownloadLimitBytesPerSecond)
 	if err != nil {
 		return "", nil, err
 	}
@@ -971,6 +981,9 @@ func ReconnectRecoveredRepository(db *sql.DB, repo models.Repository, jobs []mod
 	if err != nil {
 		return "", nil, err
 	}
+	if err := validateStoredBandwidthLimits(repo.UploadLimitBytesPerSecond, repo.DownloadLimitBytesPerSecond); err != nil {
+		return "", nil, err
+	}
 	now := time.Now().UTC()
 	var result sql.Result
 	// Both statements save the error correction overhead Kopia reported during
@@ -984,21 +997,23 @@ func ReconnectRecoveredRepository(db *sql.DB, repo models.Repository, jobs []mod
 			cold_storage=?,archive_write_class=?,location=?,canonical_identity=?,storage_identity_version=?,storage_identity_key=?,storage_identity_json=?,
 			resolved_repository_path='',resolved_repository_observed_at='',vault_size_dirty=1,vault_size_dirty_count=vault_size_dirty_count+1,
 			profile_uuid=?,attachment_generation=?,check_schedule=?,next_check=?,maintenance_schedule=?,next_maintenance=?,concurrency_mode=?,auto_unlock=?,
-			ecc_overhead_percent=?
+			ecc_overhead_percent=?,upload_limit_bytes_per_second=?,download_limit_bytes_per_second=?
 			WHERE id=? AND native_repository_id=?`, strings.TrimSpace(repo.Name), repo.Description,
 			encodedPassphrase, optionsJSON, repo.ColdStorage, repo.ArchiveWriteClass,
 			repo.Location, repo.CanonicalIdentity, repo.StorageIdentityVersion, repo.StorageIdentityKey, repo.StorageIdentityJSON,
 			repo.ProfileUUID, repo.AttachmentGeneration, check, NextRunFrom(check, now),
 			maintenance, NextRunFrom(maintenance, now), concurrencyMode, repo.AutoUnlock, repo.ECCOverheadPercent,
+			repo.UploadLimitBytesPerSecond, repo.DownloadLimitBytesPerSecond,
 			repo.ID, repo.NativeRepositoryID)
 	} else {
 		result, err = tx.Exec(`UPDATE repositories SET name=?,description=?,passphrase=?,connector_options=?,
 			cold_storage=?,archive_write_class=?,profile_uuid=?,attachment_generation=?,check_schedule=?,next_check=?,maintenance_schedule=?,next_maintenance=?,concurrency_mode=?,auto_unlock=?,
-			ecc_overhead_percent=?
+			ecc_overhead_percent=?,upload_limit_bytes_per_second=?,download_limit_bytes_per_second=?
 			WHERE id=? AND native_repository_id=?`, strings.TrimSpace(repo.Name), repo.Description,
 			encodedPassphrase, optionsJSON, repo.ColdStorage, repo.ArchiveWriteClass,
 			repo.ProfileUUID, repo.AttachmentGeneration, check, NextRunFrom(check, now),
 			maintenance, NextRunFrom(maintenance, now), concurrencyMode, repo.AutoUnlock, repo.ECCOverheadPercent,
+			repo.UploadLimitBytesPerSecond, repo.DownloadLimitBytesPerSecond,
 			repo.ID, repo.NativeRepositoryID)
 	}
 	if err != nil {

@@ -24,8 +24,8 @@ import (
 )
 
 const (
-	rcloneAuthorizationTimeout          = 15 * time.Minute
-	oneDriveLocationSurveyTimeout       = 5 * time.Minute
+	rcloneAuthorizationTimeout          = 30 * time.Minute
+	oneDriveLocationSurveyTimeout       = 10 * time.Minute
 	rcloneDropboxIdentitySourceFile     = "dropbox/dropbox.go"
 	rcloneGoogleDriveIdentitySourceFile = "drive/drive.go"
 )
@@ -322,7 +322,7 @@ func (flow *RcloneAuthorizationFlow) advanceLocked(
 			}
 		} else {
 			output, err = runRcloneAuthorizationCommand(
-				ctx, flow.binary, flow.args(args...), nil, 2*time.Minute,
+				ctx, flow.binary, flow.args(args...), nil, 4*time.Minute,
 			)
 		}
 		if err != nil {
@@ -470,7 +470,7 @@ func (flow *RcloneAuthorizationFlow) probeOneDriveLocationLocked(
 		ctx, flow.binary,
 		flow.args("config", "update", "provider", "--continue", "--state", state,
 			"--result", driveID, "--non-interactive"),
-		nil, 2*time.Minute,
+		nil, 4*time.Minute,
 	)
 	if err != nil {
 		return false, fmt.Errorf("native rclone OneDrive location check failed")
@@ -662,7 +662,7 @@ func (flow *RcloneAuthorizationFlow) readProviderConfigIfPresent(ctx context.Con
 	}
 	shown, err := runRcloneAuthorizationCommand(
 		ctx, flow.binary, flow.args("config", "show", "provider"), nil,
-		time.Minute,
+		2*time.Minute,
 	)
 	if err != nil {
 		return nil, false, fmt.Errorf("native rclone provider observation failed")
@@ -924,7 +924,7 @@ func (flow *RcloneAuthorizationFlow) discoverIdentityLocked(
 	}
 	output, err := runRcloneAuthorizationCommand(
 		ctx, flow.binary, args,
-		nil, 2*time.Minute,
+		nil, 4*time.Minute,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("native rclone account identity discovery failed")

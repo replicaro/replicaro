@@ -44,6 +44,10 @@ export interface Repository {
 	// Kopia's error correction overhead as Kopia reported it when this
 	// computer created, connected or last reconnected the vault; 0 is off.
 	eccOverheadPercent?: number;
+	// This computer's bandwidth limits for the vault, in whole bytes per
+	// second; 0 is no limit. The form shows them in Mbps.
+	uploadLimitBytesPerSecond?: number;
+	downloadLimitBytesPerSecond?: number;
 	// Saved on the server; set when a job or background worker found that this
 	// vault needs a reconnect, cleared by a later success or a reconnect.
 	reconnectRequired?: boolean;
@@ -161,7 +165,8 @@ export interface ExistingVaultPreview {
 		vault_uuid: string;
 		profile_uuid: string;
 		attachment: { client_uuid: string; generation: number; attachedAt: string; display: { computerName: string; operatingSystem: string } };
-		vaultPreferences: { name: string; description: string; concurrencyMode: "reduced" | "native" | "increased" | "maximum" };
+		// The profile writes a bandwidth limit only when one is set.
+		vaultPreferences: { name: string; description: string; concurrencyMode: "reduced" | "native" | "increased" | "maximum"; uploadLimitBytesPerSecond?: number; downloadLimitBytesPerSecond?: number };
 		createdAt: string;
 		updatedAt: string;
 		jobs: ProtectedProfileJob[];
@@ -197,6 +202,9 @@ export interface ExistingVaultPreview {
 		checkSchedule: string;
 		maintenanceSchedule: string;
 		concurrencyMode: "reduced" | "native" | "increased" | "maximum";
+		// The saved bandwidth limits in bytes per second, 0 for none.
+		uploadLimitBytesPerSecond: number;
+		downloadLimitBytesPerSecond: number;
 		isVaultOwner: boolean;
 	};
 }
@@ -522,6 +530,14 @@ export interface DashboardIssues {
 // The dashboard timeline tabs other than Issues, which has its own feed.
 export type DashboardTimelineFilter = "all" | "backups" | "restores" | "checks" | "maintenance" | "other";
 
+// A search of the dashboard timeline or Issues: the text typed, and the
+// operation kinds whose label, in the language shown, matches it (* and ? as
+// wildcards).
+export interface DashboardSearch {
+    text: string;
+    kinds: string[];
+}
+
 export type DashboardTimelineItem =
     | { id: string; kind: "operation"; operation: OperationEntry }
     | { id: string; kind: "log"; log: ActivityEntry };
@@ -540,6 +556,8 @@ export interface DashboardStats {
     failedRuns: number;
     warningRuns?: number;
     lastBackup: string;
+    // True while a size refresh of any vault is running or waiting to run.
+    vaultSizeRefreshing?: boolean;
 }
 
 export interface ActivityEntry {

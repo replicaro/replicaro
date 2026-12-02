@@ -74,7 +74,7 @@ func newKopia(custom string) Engine {
 }
 func (e *kopiaEngine) ID() string { return KopiaID }
 func (e *kopiaEngine) version(ctx context.Context) (string, error) {
-	out, err := e.run(ctx, nil, []string{"--version"}, 2*time.Minute)
+	out, err := e.run(ctx, nil, []string{"--version"}, engineVersionTimeout)
 	return strings.TrimSpace(out), err
 }
 func (e *kopiaEngine) Descriptor() Descriptor {
@@ -1338,7 +1338,13 @@ func (e *kopiaEngine) prepareIntegrityCheckCache(ctx context.Context, repo model
 		"--metadata-cache-size-mb=0",
 		"--metadata-cache-size-limit-mb=0",
 	}
-	output, err = e.run(ctx, preparationEnv, append(base, cacheArgs...), 2*time.Minute)
+	// No total deadline, like the verification that follows. `cache set`
+	// opens the repository first, and with a download limit on the vault
+	// Kopia's limiter can make that open wait for minutes before any data
+	// moves (pinned 0.23.1 reserves 20 MB of allowance for every index blob
+	// it reads with an empty cache). The operation's own context still ends
+	// it on cancel or shutdown.
+	output, err = e.run(ctx, preparationEnv, append(base, cacheArgs...), command.NoTotalDeadline)
 	if err != nil {
 		return output, err
 	}
@@ -1438,12 +1444,15 @@ const (
 )
 
 // showFormatBlob prints one format blob's raw bytes with native `kopia blob
-// show`, opening the repository with repo.Passphrase.
+// show`, opening the repository with repo.Passphrase. Like other repository
+// commands it has no total deadline: opening the repository reads every index
+// blob first, which a download limit on the vault can stretch to many minutes
+// although the blob itself is small. The caller's context ends it.
 func (e *kopiaEngine) showFormatBlob(ctx context.Context, repo models.Repository, blobID string) ([]byte, error) {
 	if blobID != KopiaRepositoryBlob && blobID != KopiaBlobcfgBlob {
 		return nil, fmt.Errorf("invalid Kopia format blob")
 	}
-	output, err := e.repoRun(ctx, repo, []string{"blob", "show", blobID}, 10*time.Minute)
+	output, err := e.repoRun(ctx, repo, []string{"blob", "show", blobID}, command.NoTotalDeadline)
 	if err != nil {
 		return nil, err
 	}
@@ -1827,6 +1836,11 @@ func kopiaStorageArgs(repo models.Repository, operation string) ([]string, error
 		return nil, err
 	}
 	common := []string{"--no-check-for-updates", "--no-enable-actions"}
+	speedArgs, err := kopiaSpeedArgs(repo)
+	if err != nil {
+		return nil, err
+	}
+	common = append(common, speedArgs...)
 	if operation == "create" {
 		common = append(common, "--encryption", "AES256-GCM-HMAC-SHA256")
 		if repo.ObjectLock.Enrolled {

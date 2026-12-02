@@ -24,7 +24,11 @@ import (
 	"github.com/local/replicaro/vaultprofile"
 )
 
-const rcloneAuthSessionLifetime = 15 * time.Minute
+// rcloneAuthSessionLifetime is how long a sign-in session lives after Connect
+// or its last use (see startFlow). It has to cover the time someone spends on
+// the provider's sign-in page; the cost of a longer value is that an abandoned
+// sign-in and its private folder stay around until it runs out.
+const rcloneAuthSessionLifetime = 30 * time.Minute
 
 type rcloneAuthEntry struct {
 	flow       *engines.RcloneAuthorizationFlow
@@ -498,7 +502,7 @@ func (store *rcloneAuthStore) claimOutcome(
 	current.flow = flow
 	current.worker = nil
 	current.relay = nil
-	// rclone's part is done for now, so the session's 15 minutes now count
+	// rclone's part is done for now, so the session's 30 minutes now count
 	// from here, as they do from every later use.
 	current.expiresAt = store.now().Add(store.lifetime)
 	store.sessions[id] = current
@@ -544,12 +548,12 @@ func (store *rcloneAuthStore) startFlow(
 	store.starting.Add(1)
 	defer store.starting.Done()
 	// The session context only carries cancellation. How long a session lives
-	// is expiresAt, which the expiry timer enforces: 15 minutes from Connect
+	// is expiresAt, which the expiry timer enforces: 30 minutes from Connect
 	// or from an answer while rclone works (its browser step included, as
-	// nothing can refresh a session while its worker runs), and 15 minutes
+	// nothing can refresh a session while its worker runs), and 30 minutes
 	// from the last use once it's ready or asking a question. A deadline on
 	// this context couldn't move with those refreshes, and would cancel a
-	// later answer's rclone step after 15 minutes from Connect.
+	// later answer's rclone step after 30 minutes from Connect.
 	sessionCtx, cancel := context.WithCancel(context.Background())
 	urlReady, worker := store.launchWorker(sessionCtx, provider, nil, "", 1)
 	store.sessions[id] = rcloneAuthEntry{
@@ -791,7 +795,7 @@ func (store *rcloneAuthStore) closeAll() error {
 	var errs []error
 	// Closing relays and cancelling workers is a separate pass ahead of any
 	// waiting: one slow reap must never leave a later callback or worker
-	// admitted until its 15-minute deadline.
+	// admitted until its 30-minute deadline.
 	stopAll := func() {
 		for id, entry := range entries {
 			if entry.relay != nil {
@@ -858,7 +862,7 @@ func mergeRcloneAuthorizedOptions(
 // lease and always releases it as retained: it reads the staged rclone.conf
 // too, and expiry skips a leased session, so that config can't be removed
 // while the Check runs. Taking the lease and releasing it as retained are
-// both uses that restart the session's 15 minutes.
+// both uses that restart the session's 30 minutes.
 func (store *rcloneAuthStore) mergeOptionsForFinalTransaction(
 	sessionID, provider string,
 	submitted map[string]string,

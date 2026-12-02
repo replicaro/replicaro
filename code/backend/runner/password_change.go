@@ -653,7 +653,12 @@ func preparePasswordChange(ctx context.Context, repo models.Repository, operatio
 }
 
 func rollbackPreparingPasswordChange(db *sql.DB, repo models.Repository, operation database.VaultPasswordChangeOperation) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	// A fresh context so the rollback still runs when the caller's was
+	// cancelled. The bound keeps storage that stopped answering from holding
+	// the password change indefinitely; when it runs out, the fence cleanup is
+	// reported as still pending. A longer bound gives slow storage more room
+	// at the cost of a longer wait before a hung rollback is reported.
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
 	defer cancel()
 	store := (vaultprofile.Store{Repository: repo})
 	if err := assertVaultPasswordChangeAuthority(ctx, store, repo, operation, true, false); err != nil {
@@ -1147,9 +1152,10 @@ func setStartupPasswordRecoveryRunning(repositoryID string, running bool) {
 // exists. It takes the vault lock of every change that still has to reach the
 // vault and keeps it; Start, called once the UI is served, lets the attempt
 // run in the background. The vault can stall (unreachable storage, a hung
-// sidecar command) for the whole 30-minute bound, and that must not keep the
-// UI and every other vault waiting. Backups and background workers take the
-// vault lock first, so they wait until its attempt ends; request kinds that
+// sidecar command) for the whole bound the caller gives it (an hour at
+// startup), and that must not keep the UI and every other vault waiting.
+// Backups and background workers take the vault lock first, so they wait
+// until its attempt ends; request kinds that
 // check the phase record (restore, check, maintenance, settings and the like)
 // are refused while it exists, and keep being refused afterwards if the
 // change is still unfinished. A change left in cleanup_pending only removes local staging

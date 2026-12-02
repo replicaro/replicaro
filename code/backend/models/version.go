@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-const ReplicaroVersion = "1.1.2"
+const ReplicaroVersion = "1.1.3"
 
 type SemanticVersion struct {
 	Major uint64

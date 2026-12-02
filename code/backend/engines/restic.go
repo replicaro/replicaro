@@ -45,7 +45,7 @@ func newRestic(custom string) Engine {
 }
 func (e *resticEngine) ID() string { return ResticID }
 func (e *resticEngine) version(ctx context.Context) (string, error) {
-	out, err := e.run(ctx, nil, []string{"version"}, 2*time.Minute)
+	out, err := e.run(ctx, nil, []string{"version"}, engineVersionTimeout)
 	return strings.TrimSpace(out), err
 }
 func (e *resticEngine) Descriptor() Descriptor {
@@ -989,6 +989,16 @@ func (e *resticEngine) runRepoCommand(ctx context.Context, repo models.Repositor
 	// controls how many backend operations Restic submits; Replicaro does not
 	// alter rclone's own transfer or checker concurrency.
 	connectorArgs = append(connectorArgs, "-o", backend+".connections="+strconv.Itoa(connections))
+	// The vault's bandwidth limits go on every repository-backed command, the
+	// same way as connections above, so they also cover the rclone backend.
+	bandwidthArgs, err := resticBandwidthArgs(repo)
+	if err != nil {
+		if closeStorage != nil {
+			err = errors.Join(err, closeStorage())
+		}
+		return "", resticPreparationFailure(err)
+	}
+	connectorArgs = append(connectorArgs, bandwidthArgs...)
 	if repo.ColdStorage && len(args) > 0 && args[0] != "unlock" {
 		connectorArgs = append(connectorArgs,
 			"-o", "s3.storage-class="+archiveWriteClass,

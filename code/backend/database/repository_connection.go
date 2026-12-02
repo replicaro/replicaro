@@ -307,14 +307,16 @@ func validateRepositoryUpdateReservation(tx *sql.Tx, expected models.Repository)
 	var coldStorage, autoUnlock bool
 	var attachmentGeneration int64
 	var requiredGeneration int64
+	var uploadLimit, downloadLimit int64
 	if err := tx.QueryRow(`SELECT name,engine,connector,cold_storage,archive_write_class,location,canonical_identity,description,
 		storage_identity_version,storage_identity_key,storage_identity_json,
 		passphrase,connector_options,native_repository_id,profile_uuid,attachment_generation,check_schedule,maintenance_schedule,
-		concurrency_mode,auto_unlock,object_lock_json,required_generation FROM repositories WHERE id=?`, expected.ID).Scan(
+		concurrency_mode,upload_limit_bytes_per_second,download_limit_bytes_per_second,auto_unlock,object_lock_json,required_generation
+		FROM repositories WHERE id=?`, expected.ID).Scan(
 		&name, &engine, &connector, &coldStorage, &archiveWriteClass, &location, &identity, &description,
 		&storageVersion, &storageKey, &storageJSON,
 		&password, &options, &nativeID, &profileUUID, &attachmentGeneration, &checkSchedule, &maintenanceSchedule,
-		&concurrencyMode, &autoUnlock, &storedObjectLock, &requiredGeneration,
+		&concurrencyMode, &uploadLimit, &downloadLimit, &autoUnlock, &storedObjectLock, &requiredGeneration,
 	); err != nil {
 		return err
 	}
@@ -341,7 +343,8 @@ func validateRepositoryUpdateReservation(tx *sql.Tx, expected models.Repository)
 		password != encodedPassword || options != encodedOptions || nativeID != expected.NativeRepositoryID ||
 		profileUUID != expected.ProfileUUID || attachmentGeneration != expected.AttachmentGeneration ||
 		checkSchedule != expected.CheckSchedule || maintenanceSchedule != expected.MaintenanceSchedule ||
-		concurrencyMode != expected.ConcurrencyMode || autoUnlock != expected.AutoUnlock || storedObjectLock != objectLockJSON {
+		concurrencyMode != expected.ConcurrencyMode || uploadLimit != expected.UploadLimitBytesPerSecond ||
+		downloadLimit != expected.DownloadLimitBytesPerSecond || autoUnlock != expected.AutoUnlock || storedObjectLock != objectLockJSON {
 		return fmt.Errorf("saved vault changed after Update existing vault review")
 	}
 	_ = requiredGeneration // Not compared: metadata catch-up can bump it after the review without the saved vault changing.

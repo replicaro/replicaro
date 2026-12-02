@@ -75,6 +75,15 @@ var disabledBackupFlags = map[string]bool{
 	"--use-fs-snapshot": true,
 }
 
+// bandwidthBackupFlags are Restic's bandwidth flags. Replicaro passes them
+// itself from the vault's bandwidth limits, so they stay refused for both
+// engines, and the message names the setting to use instead of only saying the
+// flag is controlled by Replicaro. The message is English only, like the other
+// refusals here.
+var bandwidthBackupFlags = map[string]bool{
+	"--limit-upload": true, "--limit-download": true,
+}
+
 var alwaysProtectedFlags = map[string]bool{
 	"--repo": true, "-r": true, "--repository": true, "--password": true, "-p": true, "--password-file": true, "--password-command": true,
 	"--config-file": true, "--cache-directory": true, "--source": true, "--target": true, "--to": true, "--tag": true, "--tags": true,
@@ -107,6 +116,9 @@ func validateOptions(engine string, options []string) error {
 		flag = strings.ToLower(flag)
 		if disabledBackupFlags[flag] {
 			return fmt.Errorf("%s advanced option %q is disabled because VSS filesystem snapshots are not supported", engine, flag)
+		}
+		if bandwidthBackupFlags[flag] {
+			return fmt.Errorf("%s can't be set in Advanced CLI options. Use the vault's bandwidth limit instead. You can edit bandwidth limits in vault settings.", flag)
 		}
 		// Protect snapshot timestamp override via exact --time above. A substring
 		// ban on "time" also rejects the explicitly supported --ignore-ctime and
