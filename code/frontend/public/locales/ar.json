@@ -503,6 +503,7 @@
       "many": "المهام المقيسة: {measured} من أصل {count}",
       "other": "المهام المقيسة: {measured} من أصل {count}"
     },
+    "ui.overview.clickToRefreshStats": "انقر لتحديث الإحصاءات.",
     "ui.pages.overview.issues": "المشكلات",
     "ui.pages.overview.active.operations": "العمليات النشطة",
     "ui.pages.overview.active.now": "نشطة الآن",
@@ -553,7 +554,7 @@
     "ui.pages.protect.controls.how.quickly.replicaro.finishes.backup.restore.integrity.check": "يتحكم في سرعة إنجاز Replicaro لمهام النسخ الاحتياطي والاستعادة وفحص السلامة واسترداد المساحة. تعني السرعة الأعلى استهلاكًا أكبر للمعالج والذاكرة والقرص والشبكة. اضبط السرعات الأعلى بحذر.",
     "ui.pages.protect.upload.bandwidth.limit.mbps": "حد عرض النطاق للرفع (Mbps)",
     "ui.pages.protect.download.bandwidth.limit.mbps": "حد عرض النطاق للتنزيل (Mbps)",
-    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "يحدّ من سرعة إرسال محرك النسخ الاحتياطي لبيانات هذه الخزنة واستقبالها على هذا الكمبيوتر. اترك الحقل فارغًا لعدم وضع حد. يسري الحد الجديد على المهام التي تبدأ بعد الحفظ. يطبّق كل من Restic و Kopia الحدود بطريقته الخاصة، لذا قد تختلف السرعات الفعلية.",
+    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "يحدّ من مقدار عرض النطاق الذي يمكن أن يستخدمه Replicaro لمهام هذه الخزنة. اتركه فارغًا لعدم وضع حد.",
     "ui.pages.protect.bandwidth.limit.too.small": "أدخل حدًا لعرض النطاق لا يقل عن 5 Mbps، أو اترك الحقل فارغًا لعدم وضع حد.",
     "ui.pages.protect.object.lock.activity": "حالة قفل الكائنات",
     "ui.pages.protect.active": "نشط",
@@ -1467,6 +1468,17 @@
     "ui.protect.sourceCheck.fileContinue": "المتابعة بالملف المحدد",
     "ui.jobSource.tooltip": "مصدر المهمة: {source}",
     "ui.components.directorypicker.notResponding.title": "المجلد لا يستجيب",
-    "ui.components.directorypicker.notResponding.body": "لم يستجب هذا المجلد خلال 60 ثانية. تأكد من أن محرك الأقراص أو المشاركة الشبكية متصل، ثم أعد المحاولة."
+    "ui.components.directorypicker.notResponding.body": "لم يستجب هذا المجلد خلال 60 ثانية. تأكد من أن محرك الأقراص أو المشاركة الشبكية متصل، ثم أعد المحاولة.",
+    "ui.components.directorypicker.originalLocation": "الموقع الأصلي",
+    "ui.components.directorypicker.originalLocationMissing": "الموقع الأصلي {path} غير موجود أو لا يمكن الوصول إليه على هذا الكمبيوتر. أنشئه أو اجعله متاحًا أولاً، ثم حاول مرة أخرى.",
+    "ui.components.directorypicker.originalLocationMultiple": "يوجد أكثر من موقع أصلي واحد: {paths}. اختر واحدًا بنفسك.",
+    "ui.components.directorypicker.originalLocationMore": {
+      "zero": "و{count} مواقع أخرى",
+      "one": "و{count} موقع آخر",
+      "two": "و{count} موقعان آخران",
+      "few": "و{count} مواقع أخرى",
+      "many": "و{count} موقعًا آخر",
+      "other": "و{count} موقع آخر"
+    }
   }
 }

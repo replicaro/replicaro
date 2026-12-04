@@ -455,6 +455,7 @@
       "many": "Attività misurate: {measured} su {count}",
       "other": "Attività misurate: {measured} su {count}"
     },
+    "ui.overview.clickToRefreshStats": "Fai clic per aggiornare le statistiche.",
     "ui.pages.overview.issues": "Problemi",
     "ui.pages.overview.active.operations": "Operazioni attive",
     "ui.pages.overview.active.now": "Attive ora",
@@ -505,7 +506,7 @@
     "ui.pages.protect.controls.how.quickly.replicaro.finishes.backup.restore.integrity.check": "Controlla la velocità con cui Replicaro completa le attività di backup, ripristino, controllo di integrità e recupero dello spazio. Una velocità maggiore comporta un maggiore utilizzo di CPU, memoria, disco e rete. Imposta velocità più elevate con cautela.",
     "ui.pages.protect.upload.bandwidth.limit.mbps": "Limite di banda in upload (Mbps)",
     "ui.pages.protect.download.bandwidth.limit.mbps": "Limite di banda in download (Mbps)",
-    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "Limita la velocità con cui il motore di backup invia e riceve i dati di questo deposito su questo computer. Lascia vuoto un campo per non impostare alcun limite. Un nuovo limite si applica alle attività che iniziano dopo il salvataggio. Restic e Kopia applicano i limiti a modo loro, quindi le velocità effettive possono variare.",
+    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "Limita la banda che Replicaro può usare per le attività di questo deposito. Lascia vuoto per non impostare alcun limite.",
     "ui.pages.protect.bandwidth.limit.too.small": "Inserisci un limite di banda di almeno 5 Mbps oppure lascia vuoto il campo per non impostare alcun limite.",
     "ui.pages.protect.object.lock.activity": "Stato del blocco degli oggetti",
     "ui.pages.protect.active": "Attivo",
@@ -1401,6 +1402,14 @@
     "ui.protect.sourceCheck.fileContinue": "Continua con il file selezionato",
     "ui.jobSource.tooltip": "Origine dell'attività: {source}",
     "ui.components.directorypicker.notResponding.title": "La cartella non risponde",
-    "ui.components.directorypicker.notResponding.body": "Questa cartella non ha risposto entro 60 secondi. Verifica che l'unità o la condivisione di rete sia connessa, quindi riprova."
+    "ui.components.directorypicker.notResponding.body": "Questa cartella non ha risposto entro 60 secondi. Verifica che l'unità o la condivisione di rete sia connessa, quindi riprova.",
+    "ui.components.directorypicker.originalLocation": "Posizione originale",
+    "ui.components.directorypicker.originalLocationMissing": "La posizione originale {path} non esiste o non è accessibile su questo computer. Creala o rendila disponibile prima, poi riprova.",
+    "ui.components.directorypicker.originalLocationMultiple": "C'è più di una posizione originale: {paths}. Scegline una tu.",
+    "ui.components.directorypicker.originalLocationMore": {
+      "one": "e {count} altra",
+      "many": "e altre {count}",
+      "other": "e altre {count}"
+    }
   }
 }

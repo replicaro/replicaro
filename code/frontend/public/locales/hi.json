@@ -439,6 +439,7 @@
       "one": "{count} में से {measured} जॉब मापे गए",
       "other": "{count} में से {measured} जॉब मापे गए"
     },
+    "ui.overview.clickToRefreshStats": "आँकड़े रीफ़्रेश करने के लिए क्लिक करें।",
     "ui.pages.overview.issues": "समस्याएँ",
     "ui.pages.overview.active.operations": "सक्रिय ऑपरेशन",
     "ui.pages.overview.active.now": "अभी सक्रिय",
@@ -489,7 +490,7 @@
     "ui.pages.protect.controls.how.quickly.replicaro.finishes.backup.restore.integrity.check": "यह नियंत्रित करता है कि Replicaro बैकअप, पुनर्स्थापना, अखंडता जाँच और जगह वापस पाने के जॉब कितनी जल्दी पूरे करता है। अधिक गति का अर्थ है CPU, मेमोरी, डिस्क और नेटवर्क का अधिक उपयोग। अधिक गति सावधानी से सेट करें।",
     "ui.pages.protect.upload.bandwidth.limit.mbps": "अपलोड बैंडविड्थ सीमा (Mbps)",
     "ui.pages.protect.download.bandwidth.limit.mbps": "डाउनलोड बैंडविड्थ सीमा (Mbps)",
-    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "यह सीमित करता है कि इस कंप्यूटर पर बैकअप इंजन इस वॉल्ट का डेटा कितनी तेज़ी से भेजता और प्राप्त करता है। कोई सीमा न रखने के लिए फ़ील्ड खाली छोड़ें। नई सीमा उन जॉब पर लागू होती है जो सहेजने के बाद शुरू होते हैं। Restic और Kopia सीमाएँ अपने-अपने तरीके से लागू करते हैं, इसलिए वास्तविक गति अलग हो सकती है।",
+    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "यह सीमित करता है कि Replicaro इस वॉल्ट के जॉब के लिए कितनी बैंडविड्थ उपयोग कर सकता है। कोई सीमा न रखने के लिए खाली छोड़ें।",
     "ui.pages.protect.bandwidth.limit.too.small": "कम से कम 5 Mbps की बैंडविड्थ सीमा दर्ज करें, या कोई सीमा न रखने के लिए फ़ील्ड खाली छोड़ें।",
     "ui.pages.protect.object.lock.activity": "ऑब्जेक्ट लॉक की गतिविधि",
     "ui.pages.protect.active": "सक्रिय",
@@ -1379,6 +1380,13 @@
     "ui.protect.sourceCheck.fileContinue": "चुनी गई फ़ाइल के साथ जारी रखें",
     "ui.jobSource.tooltip": "जॉब का स्रोत: {source}",
     "ui.components.directorypicker.notResponding.title": "फ़ोल्डर प्रतिक्रिया नहीं दे रहा है",
-    "ui.components.directorypicker.notResponding.body": "इस फ़ोल्डर ने 60 सेकंड के भीतर प्रतिक्रिया नहीं दी। जाँचें कि ड्राइव या नेटवर्क शेयर कनेक्ट है, फिर दोबारा कोशिश करें।"
+    "ui.components.directorypicker.notResponding.body": "इस फ़ोल्डर ने 60 सेकंड के भीतर प्रतिक्रिया नहीं दी। जाँचें कि ड्राइव या नेटवर्क शेयर कनेक्ट है, फिर दोबारा कोशिश करें।",
+    "ui.components.directorypicker.originalLocation": "मूल स्थान",
+    "ui.components.directorypicker.originalLocationMissing": "मूल स्थान {path} इस कंप्यूटर पर मौजूद नहीं है या उस तक पहुँचा नहीं जा सकता। पहले इसे बनाएँ या उपलब्ध कराएँ, फिर दोबारा कोशिश करें।",
+    "ui.components.directorypicker.originalLocationMultiple": "एक से अधिक मूल स्थान हैं: {paths}। स्वयं एक चुनें।",
+    "ui.components.directorypicker.originalLocationMore": {
+      "one": "और {count} अन्य",
+      "other": "और {count} अन्य"
+    }
   }
 }

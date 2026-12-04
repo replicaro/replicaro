@@ -8,7 +8,8 @@ import { DirectoryField } from "../components/DirectoryPicker";
 import { FileDownloadButton } from "../components/FileDownloadButton";
 import { FloatingTooltip } from "../components/FloatingTooltip";
 import { JobSourceLabel } from "../components/JobSourceLabel";
-import { fileHistorySourceJob, jobSourceTooltip, pathWithinJob } from "../jobSourceDisplay";
+import { fileHistorySourceJob, jobCurrentSource, jobSourceTooltip, pathWithinJob } from "../jobSourceDisplay";
+import { originalLocations, snapshotSourcePaths } from "../originalLocation";
 import { displayPath } from "../nativePathDisplay";
 import { ltrIsolate } from "../services/rcloneRemote";
 import { MetadataIndexNotice } from "../components/MetadataIndexNotice";
@@ -986,6 +987,22 @@ function VaultFileHistory({
 		return { snapshotId: version?.snapshotId ?? "", path: result.path, nativeRootId: version?.nativeRootId ?? "" };
 	});
 	const restoreSelectionConflict = selectionConflict(selectedResults, selectedVersion);
+	// The folders the destination picker's Original location row opens (see
+	// originalLocation.ts): a file's folder, a folder itself, and for a
+	// single-file source the folder that held it, each from the backup the
+	// item restores from. Items from different folders give several.
+	const restoreOriginalLocations = selectedResults.length ? originalLocations(selectedResults.map((result) => {
+		const version = selectedVersion(result);
+		const job = sourceJob(result.source);
+		const snapshot = version ? snapshots.find((candidate) => candidate.id === version.snapshotId) : undefined;
+		return {
+			root: version?.source ?? result.source,
+			path: result.path,
+			isFile: !(version?.isDir ?? result.isDir),
+			jobSource: job ? jobCurrentSource(job) : undefined,
+			nativeSourcePaths: snapshot ? snapshotSourcePaths(snapshot) : undefined,
+		};
+	})) : undefined;
 	// Kopia restores a selected folder's contents straight into the
 	// destination, so several items that include a folder would merge there.
 	// The backend refuses such a request; this shows the same text before
@@ -1436,7 +1453,7 @@ function VaultFileHistory({
 		})}</div>
 		{restoreSelectionConflict && <div className="inline-error" role="alert">{restoreSelectionConflict}</div>}
 		{kopiaFolderSelectionConflict && <div className="inline-error" role="alert">{kopiaFolderSelectionConflict}</div>}
-		<label className="field"><span>{t("ui.pages.findfile.restore.destination")}</span><DirectoryField value={effectiveTargetPath} onChange={setTargetPath} placeholder={kopiaSelectionIncludesFile ? t("ui.restore.chooseExistingFolder") : t("ui.pages.findfile.choose.a.new.or.existing.destination")} /></label>
+		<label className="field"><span>{t("ui.pages.findfile.restore.destination")}</span><DirectoryField value={effectiveTargetPath} onChange={setTargetPath} placeholder={kopiaSelectionIncludesFile ? t("ui.restore.chooseExistingFolder") : t("ui.pages.findfile.choose.a.new.or.existing.destination")} originalLocations={restoreOriginalLocations} /></label>
 			<button className="btn primary find-restore-button" disabled={!canRestore} onClick={reviewRestore}><Icon name="restore" size={14} />{t("ui.pages.findfile.review.restore")}</button>
 		</aside>;
 		const showSearchSurface = allVaults || Boolean(error || indexing || searching || matchesVisible || indexState?.repositoryFailed || (indexState?.failedSnapshots ?? 0) > 0);

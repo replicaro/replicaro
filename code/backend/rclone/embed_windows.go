@@ -17,5 +17,5 @@ func embeddedExecutable() (appdata.Executable, error) {
 
 func embeddedBinaryName() string { return "rclone.exe" }
 func embeddedBinarySHA256() string {
-	return "033eee51c9ad47c2de2624b6674d355274bcd6cf0027a5f85db4437ba24ae81c"
+	return "acd80683e23151e93bbe0d6ffa74d26e542ec510332f630beecb9944f8d1a623"
 }

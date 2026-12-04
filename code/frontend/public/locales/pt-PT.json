@@ -455,6 +455,7 @@
       "many": "Tarefas medidas: {measured} de {count}",
       "other": "Tarefas medidas: {measured} de {count}"
     },
+    "ui.overview.clickToRefreshStats": "Clique para atualizar as estatísticas.",
     "ui.pages.overview.issues": "Problemas",
     "ui.pages.overview.active.operations": "Operações ativas",
     "ui.pages.overview.active.now": "Ativas agora",
@@ -505,7 +506,7 @@
     "ui.pages.protect.controls.how.quickly.replicaro.finishes.backup.restore.integrity.check": "Controla a rapidez com que o Replicaro conclui tarefas de cópia de segurança, restauro, verificação de integridade e libertação de espaço. Uma velocidade superior implica maior utilização do CPU, da memória, do disco e da rede. Defina velocidades superiores com cuidado.",
     "ui.pages.protect.upload.bandwidth.limit.mbps": "Limite de largura de banda de carregamento (Mbps)",
     "ui.pages.protect.download.bandwidth.limit.mbps": "Limite de largura de banda de transferência (Mbps)",
-    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "Limita a velocidade a que o motor de cópias de segurança envia e recebe os dados deste cofre neste computador. Deixe um campo vazio para não ter limite. Um novo limite aplica-se às tarefas que começarem depois de guardar. O Restic e o Kopia aplicam os limites cada um à sua maneira, pelo que as velocidades reais podem variar.",
+    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "Limita a largura de banda que o Replicaro pode utilizar nas tarefas deste cofre. Deixe vazio para não ter limite.",
     "ui.pages.protect.bandwidth.limit.too.small": "Introduza um limite de largura de banda de, pelo menos, 5 Mbps ou deixe o campo vazio para não ter limite.",
     "ui.pages.protect.object.lock.activity": "Atividade do bloqueio de objetos",
     "ui.pages.protect.active": "Ativo",
@@ -1401,6 +1402,14 @@
     "ui.protect.sourceCheck.fileContinue": "Continuar com o ficheiro selecionado",
     "ui.jobSource.tooltip": "Origem da tarefa: {source}",
     "ui.components.directorypicker.notResponding.title": "A pasta não está a responder",
-    "ui.components.directorypicker.notResponding.body": "Esta pasta não respondeu no prazo de 60 segundos. Verifique se a unidade ou a partilha de rede está ligada e tente novamente."
+    "ui.components.directorypicker.notResponding.body": "Esta pasta não respondeu no prazo de 60 segundos. Verifique se a unidade ou a partilha de rede está ligada e tente novamente.",
+    "ui.components.directorypicker.originalLocation": "Localização original",
+    "ui.components.directorypicker.originalLocationMissing": "A localização original {path} não existe ou não está acessível neste computador. Crie-a ou torne-a disponível primeiro e tente novamente.",
+    "ui.components.directorypicker.originalLocationMultiple": "Existe mais do que uma localização original: {paths}. Escolha uma por si.",
+    "ui.components.directorypicker.originalLocationMore": {
+      "one": "e mais {count}",
+      "many": "e mais {count}",
+      "other": "e mais {count}"
+    }
   }
 }

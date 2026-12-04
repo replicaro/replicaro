@@ -423,6 +423,7 @@
     "ui.overview.jobsMeasured": {
       "other": "{count}件中{measured}件のジョブを測定済み"
     },
+    "ui.overview.clickToRefreshStats": "クリックすると統計を更新します。",
     "ui.pages.overview.issues": "問題",
     "ui.pages.overview.active.operations": "進行中の操作",
     "ui.pages.overview.active.now": "現在進行中",
@@ -473,7 +474,7 @@
     "ui.pages.protect.controls.how.quickly.replicaro.finishes.backup.restore.integrity.check": "Replicaroのバックアップ、復元、整合性チェック、領域の回収ジョブの完了速度を調整します。速度を上げると、CPU、メモリ、ディスク、ネットワークの使用量が増えます。高速に設定する際は注意してください。",
     "ui.pages.protect.upload.bandwidth.limit.mbps": "アップロード帯域幅の上限（Mbps）",
     "ui.pages.protect.download.bandwidth.limit.mbps": "ダウンロード帯域幅の上限（Mbps）",
-    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "このコンピューターでバックアップエンジンがこのボールトのデータを送受信する速度を制限します。上限を設けない場合は欄を空にしてください。新しい上限は、保存後に開始するジョブに適用されます。ResticとKopiaはそれぞれ独自の方法で上限を適用するため、実際の速度は異なる場合があります。",
+    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "このボールトのジョブでReplicaroが使用できる帯域幅を制限します。上限を設けない場合は空にしてください。",
     "ui.pages.protect.bandwidth.limit.too.small": "帯域幅の上限は5 Mbps以上で入力するか、上限を設けない場合は欄を空にしてください。",
     "ui.pages.protect.object.lock.activity": "オブジェクトロックの動作状態",
     "ui.pages.protect.active": "有効",
@@ -1357,6 +1358,12 @@
     "ui.protect.sourceCheck.fileContinue": "選択したファイルで続行",
     "ui.jobSource.tooltip": "ジョブのソース: {source}",
     "ui.components.directorypicker.notResponding.title": "フォルダーが応答しません",
-    "ui.components.directorypicker.notResponding.body": "このフォルダーは60秒以内に応答しませんでした。ドライブまたはネットワーク共有が接続されていることを確認してから、もう一度お試しください。"
+    "ui.components.directorypicker.notResponding.body": "このフォルダーは60秒以内に応答しませんでした。ドライブまたはネットワーク共有が接続されていることを確認してから、もう一度お試しください。",
+    "ui.components.directorypicker.originalLocation": "元の場所",
+    "ui.components.directorypicker.originalLocationMissing": "元の場所 {path} はこのコンピューターに存在しないか、アクセスできません。先に作成するか利用できるようにしてから、もう一度お試しください。",
+    "ui.components.directorypicker.originalLocationMultiple": "元の場所が複数あります：{paths}。いずれかをご自身で選択してください。",
+    "ui.components.directorypicker.originalLocationMore": {
+      "other": "ほか {count} 件"
+    }
   }
 }

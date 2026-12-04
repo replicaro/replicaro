@@ -439,6 +439,7 @@
       "one": "کارهای اندازه‌گیری‌شده: {measured} از {count}",
       "other": "کارهای اندازه‌گیری‌شده: {measured} از {count}"
     },
+    "ui.overview.clickToRefreshStats": "برای تازه‌سازی آمار کلیک کنید.",
     "ui.pages.overview.issues": "اشکالات",
     "ui.pages.overview.active.operations": "عملیات فعال",
     "ui.pages.overview.active.now": "اکنون فعال",
@@ -489,7 +490,7 @@
     "ui.pages.protect.controls.how.quickly.replicaro.finishes.backup.restore.integrity.check": "سرعت تکمیل کارهای پشتیبان‌گیری، بازیابی، بررسی یکپارچگی و آزادسازی فضا توسط Replicaro را کنترل می‌کند. سرعت بالاتر به معنای مصرف بیشتر پردازنده، حافظه، دیسک و شبکه است. سرعت‌های بالاتر را با احتیاط تنظیم کنید.",
     "ui.pages.protect.upload.bandwidth.limit.mbps": "محدودیت پهنای باند آپلود (Mbps)",
     "ui.pages.protect.download.bandwidth.limit.mbps": "محدودیت پهنای باند دانلود (Mbps)",
-    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "سرعت ارسال و دریافت داده‌های این خزانه توسط موتور پشتیبان‌گیری را در این رایانه محدود می‌کند. برای نداشتن محدودیت، فیلد را خالی بگذارید. محدودیت جدید برای کارهایی اعمال می‌شود که پس از ذخیره شروع می‌شوند. Restic و Kopia محدودیت‌ها را به روش خودشان اعمال می‌کنند، بنابراین سرعت‌های واقعی ممکن است متفاوت باشد.",
+    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "مقدار پهنای باندی را که Replicaro می‌تواند برای کارهای این خزانه استفاده کند محدود می‌کند. برای نداشتن محدودیت، خالی بگذارید.",
     "ui.pages.protect.bandwidth.limit.too.small": "محدودیت پهنای باندی دست‌کم ۵ Mbps وارد کنید، یا برای نداشتن محدودیت، فیلد را خالی بگذارید.",
     "ui.pages.protect.object.lock.activity": "فعالیت قفل اشیا",
     "ui.pages.protect.active": "فعال",
@@ -1379,6 +1380,13 @@
     "ui.protect.sourceCheck.fileContinue": "ادامه با فایل انتخاب‌شده",
     "ui.jobSource.tooltip": "مبدأ کار: {source}",
     "ui.components.directorypicker.notResponding.title": "پوشه پاسخ نمی‌دهد",
-    "ui.components.directorypicker.notResponding.body": "این پوشه در ۶۰ ثانیه پاسخ نداد. بررسی کنید که درایو یا اشتراک شبکه متصل باشد، سپس دوباره تلاش کنید."
+    "ui.components.directorypicker.notResponding.body": "این پوشه در ۶۰ ثانیه پاسخ نداد. بررسی کنید که درایو یا اشتراک شبکه متصل باشد، سپس دوباره تلاش کنید.",
+    "ui.components.directorypicker.originalLocation": "مکان اصلی",
+    "ui.components.directorypicker.originalLocationMissing": "مکان اصلی {path} در این رایانه وجود ندارد یا قابل دسترسی نیست. ابتدا آن را بسازید یا در دسترس قرار دهید و سپس دوباره امتحان کنید.",
+    "ui.components.directorypicker.originalLocationMultiple": "بیش از یک مکان اصلی وجود دارد: {paths}. خودتان یکی را انتخاب کنید.",
+    "ui.components.directorypicker.originalLocationMore": {
+      "one": "و {count} مورد دیگر",
+      "other": "و {count} مورد دیگر"
+    }
   }
 }

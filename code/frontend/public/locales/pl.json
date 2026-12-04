@@ -471,6 +471,7 @@
       "many": "Zmierzone zadania: {measured} z {count}",
       "other": "Zmierzone zadania: {measured} z {count}"
     },
+    "ui.overview.clickToRefreshStats": "Kliknij, aby odświeżyć statystyki.",
     "ui.pages.overview.issues": "Problemy",
     "ui.pages.overview.active.operations": "Aktywne operacje",
     "ui.pages.overview.active.now": "Teraz aktywne",
@@ -521,7 +522,7 @@
     "ui.pages.protect.controls.how.quickly.replicaro.finishes.backup.restore.integrity.check": "Określa, jak szybko Replicaro kończy zadania tworzenia kopii zapasowych, przywracania, kontroli integralności i odzyskiwania miejsca. Większa szybkość oznacza większe wykorzystanie procesora, pamięci, dysku i sieci. Zachowaj ostrożność przy ustawianiu większej szybkości.",
     "ui.pages.protect.upload.bandwidth.limit.mbps": "Limit przepustowości wysyłania (Mbps)",
     "ui.pages.protect.download.bandwidth.limit.mbps": "Limit przepustowości pobierania (Mbps)",
-    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "Ogranicza szybkość, z jaką silnik kopii zapasowych wysyła i odbiera dane tego magazynu na tym komputerze. Pozostaw pole puste, aby nie ustawiać limitu. Nowy limit dotyczy zadań uruchomionych po zapisaniu. Restic i Kopia stosują limity na swój sposób, więc rzeczywiste szybkości mogą się różnić.",
+    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "Ogranicza przepustowość, jaką Replicaro może wykorzystać na potrzeby zadań tego magazynu. Pozostaw puste, aby nie ustawiać limitu.",
     "ui.pages.protect.bandwidth.limit.too.small": "Wpisz limit przepustowości wynoszący co najmniej 5 Mbps lub pozostaw pole puste, aby nie ustawiać limitu.",
     "ui.pages.protect.object.lock.activity": "Aktywność blokady obiektów",
     "ui.pages.protect.active": "Aktywna",
@@ -1423,6 +1424,15 @@
     "ui.protect.sourceCheck.fileContinue": "Kontynuuj z wybranym plikiem",
     "ui.jobSource.tooltip": "Źródło zadania: {source}",
     "ui.components.directorypicker.notResponding.title": "Folder nie odpowiada",
-    "ui.components.directorypicker.notResponding.body": "Ten folder nie odpowiedział w ciągu 60 sekund. Sprawdź, czy dysk lub udział sieciowy jest podłączony, a następnie spróbuj ponownie."
+    "ui.components.directorypicker.notResponding.body": "Ten folder nie odpowiedział w ciągu 60 sekund. Sprawdź, czy dysk lub udział sieciowy jest podłączony, a następnie spróbuj ponownie.",
+    "ui.components.directorypicker.originalLocation": "Pierwotna lokalizacja",
+    "ui.components.directorypicker.originalLocationMissing": "Pierwotna lokalizacja {path} nie istnieje lub jest niedostępna na tym komputerze. Najpierw ją utwórz lub udostępnij, a potem spróbuj ponownie.",
+    "ui.components.directorypicker.originalLocationMultiple": "Istnieje więcej niż jedna pierwotna lokalizacja: {paths}. Wybierz jedną samodzielnie.",
+    "ui.components.directorypicker.originalLocationMore": {
+      "one": "i {count} inna",
+      "few": "i {count} inne",
+      "many": "i {count} innych",
+      "other": "i {count} innej"
+    }
   }
 }

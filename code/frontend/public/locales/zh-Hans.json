@@ -423,6 +423,7 @@
     "ui.overview.jobsMeasured": {
       "other": "共 {count} 个作业，已测量 {measured} 个"
     },
+    "ui.overview.clickToRefreshStats": "点击以刷新统计数据。",
     "ui.pages.overview.issues": "问题",
     "ui.pages.overview.active.operations": "正在进行的操作",
     "ui.pages.overview.active.now": "当前正在进行",
@@ -473,7 +474,7 @@
     "ui.pages.protect.controls.how.quickly.replicaro.finishes.backup.restore.integrity.check": "控制 Replicaro 完成备份、还原、完整性检查和空间回收作业的速度。速度越高，CPU、内存、磁盘和网络的使用量就越大。请谨慎设置较高速度。",
     "ui.pages.protect.upload.bandwidth.limit.mbps": "上传带宽限制（Mbps）",
     "ui.pages.protect.download.bandwidth.limit.mbps": "下载带宽限制（Mbps）",
-    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "限制备份引擎在此电脑上发送和接收此备份库数据的速度。将字段留空表示不限制。新的限制适用于保存后开始的作业。Restic 和 Kopia 以各自的方式应用限制，因此实际速度可能有所不同。",
+    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "限制 Replicaro 在此备份库的作业中可使用的带宽。留空表示不限制。",
     "ui.pages.protect.bandwidth.limit.too.small": "请输入至少 5 Mbps 的带宽限制，或将字段留空表示不限制。",
     "ui.pages.protect.object.lock.activity": "对象锁定状态",
     "ui.pages.protect.active": "已启用",
@@ -1357,6 +1358,12 @@
     "ui.protect.sourceCheck.fileContinue": "继续使用所选文件",
     "ui.jobSource.tooltip": "作业备份源：{source}",
     "ui.components.directorypicker.notResponding.title": "文件夹无响应",
-    "ui.components.directorypicker.notResponding.body": "此文件夹在 60 秒内没有响应。请检查驱动器或网络共享是否已连接，然后重试。"
+    "ui.components.directorypicker.notResponding.body": "此文件夹在 60 秒内没有响应。请检查驱动器或网络共享是否已连接，然后重试。",
+    "ui.components.directorypicker.originalLocation": "原始位置",
+    "ui.components.directorypicker.originalLocationMissing": "原始位置 {path} 在此电脑上不存在或无法访问。请先创建它或使其可用，然后重试。",
+    "ui.components.directorypicker.originalLocationMultiple": "有多个原始位置：{paths}。请自行选择一个。",
+    "ui.components.directorypicker.originalLocationMore": {
+      "other": "以及另外 {count} 个"
+    }
   }
 }

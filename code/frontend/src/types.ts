@@ -121,6 +121,12 @@ export interface Snapshot {
 		markers?: string[];
 	 };
 	 sourceRoots?: Array<{ path: string; user?: string; host?: string; nativeRootId: string }>;
+	 // The source paths the backup's own header lists. They differ from the
+	 // roots above for an untagged Restic snapshot, which is browsed beneath
+	 // "/". The backend's cache stores them for every snapshot, falling back
+	 // to the root paths when the header names none; when the field is absent
+	 // anyway, snapshotSourcePaths uses the roots' paths.
+	 nativeSourcePaths?: string[];
 	 // Native roots this snapshot recorded as a single file, from its indexed
 	 // entries. Absent for folder snapshots and snapshots not indexed yet.
 	 fileRootIds?: string[];

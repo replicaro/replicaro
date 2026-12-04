@@ -24,7 +24,7 @@ type RcloneProviderDefinition struct {
 	IdentityFields []string
 }
 
-// These fields are bound to pinned rclone 1.75.1's native configuration.
+// These fields are bound to pinned rclone 1.76.0's native configuration.
 // Custom OAuth client fields are intentionally absent.
 var rcloneProviders = []RcloneProviderDefinition{
 	{

@@ -423,6 +423,7 @@
     "ui.overview.jobsMeasured": {
       "other": "{count} 个工作之中有 {measured} 个已量度"
     },
+    "ui.overview.clickToRefreshStats": "揿一下就刷新统计数据。",
     "ui.pages.overview.issues": "问题",
     "ui.pages.overview.active.operations": "进行中操作",
     "ui.pages.overview.active.now": "目前进行中",
@@ -473,7 +474,7 @@
     "ui.pages.protect.controls.how.quickly.replicaro.finishes.backup.restore.integrity.check": "控制 Replicaro 完成备份、还原、完整性检查同回收空间工作嘅速度。速度越高，CPU、内存、磁盘同网络用量亦会越高。设置较高速度时请小心。",
     "ui.pages.protect.upload.bandwidth.limit.mbps": "上传带宽上限（Mbps）",
     "ui.pages.protect.download.bandwidth.limit.mbps": "下载带宽上限（Mbps）",
-    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "限制备份引擎喺呢部电脑传送同接收呢个备份库数据嘅速度。字段留空就冇上限。新上限只适用于你保存之后先开始嘅工作。Restic 同 Kopia 会用各自嘅方式应用上限，所以实际速度可能会唔同。",
+    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "限制 Replicaro 喺呢个备份库嘅工作可以用几多带宽。留空就冇上限。",
     "ui.pages.protect.bandwidth.limit.too.small": "请输入最少 5 Mbps 嘅带宽上限，或者将字段留空，就冇上限。",
     "ui.pages.protect.object.lock.activity": "对象锁定状态",
     "ui.pages.protect.active": "启用中",
@@ -1357,6 +1358,12 @@
     "ui.protect.sourceCheck.fileContinue": "用拣咗嘅文件继续",
     "ui.jobSource.tooltip": "工作来源：{source}",
     "ui.components.directorypicker.notResponding.title": "文件夹冇回应",
-    "ui.components.directorypicker.notResponding.body": "呢个文件夹喺 60 秒内冇回应。请检查驱动器或者网络共享位置系咪已经连接，然后再试。"
+    "ui.components.directorypicker.notResponding.body": "呢个文件夹喺 60 秒内冇回应。请检查驱动器或者网络共享位置系咪已经连接，然后再试。",
+    "ui.components.directorypicker.originalLocation": "原本位置",
+    "ui.components.directorypicker.originalLocationMissing": "原本位置 {path} 喺呢部电脑度唔存在或者用唔到。请先建立佢或者令佢用得到，然后再试。",
+    "ui.components.directorypicker.originalLocationMultiple": "原本位置多过一个：{paths}。请自己拣一个。",
+    "ui.components.directorypicker.originalLocationMore": {
+      "other": "同另外 {count} 个"
+    }
   }
 }

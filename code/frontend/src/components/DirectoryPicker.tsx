@@ -1,6 +1,7 @@
-import { t } from "../i18n";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { getEffectiveLocale, renderMessage, t } from "../i18n";
+import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 
+import { isAbsolutePathOnHost, joinFileName, listFormatLocale, parentFolder } from "../originalLocation";
 import { APIError, browseDirectories } from "../services/api";
 import type { DirectoryListing } from "../types";
 import { Icon, Loading, Modal } from "./ui";
@@ -30,6 +31,8 @@ export function DirectoryField({
 	readOnly = false,
 	autoFocus = false,
 	pick = "folder",
+	originalLocations,
+	fileName,
 }: {
     value: string;
     onChange: (value: string) => void;
@@ -44,6 +47,15 @@ export function DirectoryField({
 	readOnly?: boolean;
 	autoFocus?: boolean;
 	pick?: DirectoryPickMode;
+	// Restore destinations only: the folders the restored items came from
+	// (see originalLocation.ts). The picker then offers an "Original location"
+	// row that opens the folder. More than one can't be chosen for the user
+	// and only shows a message. Leave it out everywhere else.
+	originalLocations?: string[];
+	// For a box that holds a file path rather than a folder: the picker opens
+	// on the folder of the path in the box, and the chosen folder comes back
+	// with this name after it.
+	fileName?: string;
 }) {
     const [open, setOpen] = useState(false);
 
@@ -68,10 +80,12 @@ export function DirectoryField({
             </div>
             {open && (
                 <DirectoryPicker
-                    initialPath={value}
+                    initialPath={fileName !== undefined && value ? parentFolder(value) : value}
 					pick={pick}
+					originalLocations={originalLocations}
                     onCancel={() => setOpen(false)}
-                    onSelect={(path, kind) => {
+                    onSelect={(chosen, kind) => {
+						const path = fileName !== undefined ? joinFileName(chosen, fileName) : chosen;
                         onChange(path);
 						onPicked?.(path, kind);
                         setOpen(false);
@@ -82,14 +96,38 @@ export function DirectoryField({
     );
 }
 
+// The paths in the "more than one original location" message: the first
+// five, as a list in the UI language, then how many more there are. The
+// "and N more" text already brings its own "and", so before it the five are
+// only separated, with the separator the list puts between its first items
+// (", " in English, "、" in Japanese). A language the browser can't format
+// lists in gets plain ", " separators and no "and".
+function originalLocationsList(paths: string[]): ReactNode {
+	const shown = paths.slice(0, 5);
+	const more = paths.length - shown.length;
+	const locale = listFormatLocale(getEffectiveLocale());
+	const parts: Array<{ type: string; value: string }> = locale
+		? new Intl.ListFormat(locale, { type: "conjunction" }).formatToParts(shown)
+		: shown.flatMap((path, index) => index > 0 ? [{ type: "literal", value: ", " }, { type: "element", value: path }] : [{ type: "element", value: path }]);
+	const separator = more > 0 ? parts.find((part) => part.type === "literal")?.value : undefined;
+	return <>
+		{parts.map((part, index) => part.type === "element"
+			? <bdi key={index} className="directory-error-path" dir="ltr">{part.value}</bdi>
+			: <Fragment key={index}>{separator ?? part.value}</Fragment>)}
+		{more > 0 && ` ${t("ui.components.directorypicker.originalLocationMore", { count: more })}`}
+	</>;
+}
+
 function DirectoryPicker({
     initialPath,
 	pick,
+	originalLocations,
     onSelect,
     onCancel,
 }: {
     initialPath: string;
 	pick: DirectoryPickMode;
+	originalLocations?: string[];
     onSelect: (path: string, kind: "file" | "folder") => void;
     onCancel: () => void;
 }) {
@@ -99,7 +137,7 @@ function DirectoryPicker({
 	// The file chosen in the open folder, by its path; empty when none is.
 	// Only the file modes ever set it.
 	const [chosenFile, setChosenFile] = useState("");
-    const [error, setError] = useState("");
+    const [error, setError] = useState<ReactNode>("");
 	// The backend ends a listing after 60 seconds when the folder (typically a
 	// dead network share or a disconnected mapped drive) does not answer; the
 	// OS call itself keeps running on the server. That case gets its own
@@ -118,7 +156,10 @@ function DirectoryPicker({
 		requestRef.current = null;
 	}, []);
 
-	const load = useCallback(async (requested: string) => {
+	// missingMessage replaces the backend's text when the requested folder
+	// doesn't exist. Only the Original location row passes one; a path typed
+	// in the box keeps the backend's error.
+	const load = useCallback(async (requested: string, missingMessage?: ReactNode) => {
 		// keepError is set only for the fallback below, which must not clear the
 		// error that caused it.
 		const run = async (target: string, keepError: boolean): Promise<void> => {
@@ -156,6 +197,7 @@ function DirectoryPicker({
 				// the folder the user asked for.
 				if (!keepError) {
 					if (reason instanceof APIError && reason.code === "directory_not_responding") setNotResponding(true);
+					else if (missingMessage && reason instanceof APIError && reason.code === "directory_missing") setError(missingMessage);
 					else setError((reason as Error).message);
 				}
 				// When the very first folder fails there is nothing to keep, so
@@ -192,6 +234,32 @@ function DirectoryPicker({
 	// In "fileOrFolder" the button returns the chosen file, or the open folder
 	// when no file is chosen. In "file" it only ever returns a file.
 	const returnsFile = listsFiles && chosenFile !== "";
+
+	// The Original location row only moves the picker, through the same load
+	// as any other folder, so Select this folder still returns a folder that
+	// listed. A message that needs no listing leaves the picker on the folder
+	// it shows, as a failed load does.
+	const openOriginalLocation = (current: DirectoryListing) => {
+		const showError = (message: ReactNode) => {
+			cancelLoad();
+			setError(message);
+			setNotResponding(false);
+			setPath(current.current);
+			setChosenFile("");
+		};
+		const locations = originalLocations ?? [];
+		if (locations.length > 1) {
+			showError(renderMessage("ui.components.directorypicker.originalLocationMultiple", { paths: <Fragment key="paths">{originalLocationsList(locations)}</Fragment> }));
+			return;
+		}
+		const target = locations[0];
+		const missing = renderMessage("ui.components.directorypicker.originalLocationMissing", { path: <bdi key="path" className="directory-error-path" dir="ltr">{target}</bdi> });
+		// A path of the other OS (C:\ on Linux, /Users on Windows) can't be
+		// here, and a Windows backend would read /Users as C:\Users, so it is
+		// missing without asking. The open folder shows which OS this is.
+		if (!isAbsolutePathOnHost(target, current.current)) showError(missing);
+		else void load(target, missing);
+	};
 
     return (
         <Modal title={listsFiles ? t("ui.components.directorypicker.chooseFileOrFolder") : t("ui.components.directorypicker.choose.a.folder")} onClose={close} wide>
@@ -238,7 +306,21 @@ function DirectoryPicker({
                         ))}
                     </div>
                     <div className="directory-list">
-                        {listing.parent && (
+						{/* Up one level stays a row of its own unless the picker
+						    has an original location; then both share one row,
+						    each its own button. */}
+						{originalLocations?.length ? (
+							<div className="directory-up-row">
+								<button type="button" className="directory-up" onClick={() => openOriginalLocation(listing)}>
+									<Icon name="arrowUp" size={16} /> <span>{t("ui.components.directorypicker.originalLocation")}</span>
+								</button>
+								{listing.parent && (
+									<button type="button" className="directory-up" onClick={() => void load(listing.parent)}>
+										<Icon name="arrowUp" size={16} /> <span>{t("ui.components.directorypicker.up.one.level")}</span>
+									</button>
+								)}
+							</div>
+						) : listing.parent && (
                             <button type="button" className="directory-up" onClick={() => void load(listing.parent)}>
                                 <Icon name="arrowUp" size={16} /> <span>{t("ui.components.directorypicker.up.one.level")}</span>
                             </button>

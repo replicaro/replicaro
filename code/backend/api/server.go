@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"net/http"
 	"net/url"
@@ -620,6 +621,13 @@ func handlerForExecutionInstanceWithReader(
 		listing, err := browseDirectoriesBounded(r.Context(), query.Get("path"), containerPackage, mode)
 		if errors.Is(err, errDirectoryNotResponding) {
 			writeCodedError(w, http.StatusGatewayTimeout, "directory_not_responding", err.Error())
+			return
+		}
+		if errors.Is(err, fs.ErrNotExist) {
+			// Same status and text as any other refused path; the code lets
+			// the picker's Original location row say the folder is missing.
+			markSupportResponseError(w, err, false)
+			writeCodedError(w, http.StatusBadRequest, "directory_missing", errorToastMessage(err))
 			return
 		}
 		if err != nil {
@@ -1581,6 +1589,14 @@ func handlerForExecutionInstanceWithReader(
 				// Restic headers don't say whether a path was a file. Folder
 				// snapshots, and snapshots not indexed yet, leave it out.
 				FileRootIDs []string `json:"fileRootIds,omitempty"`
+				// NativeSourcePaths are the source paths the snapshot's own
+				// header lists. The cache stores the list for every snapshot,
+				// falling back to the root paths when the header names none.
+				// The restore folder picker opens an item's original folder
+				// from them when the indexed roots are not the source paths
+				// (an untagged Restic snapshot is indexed beneath "/"); when
+				// the field is absent, the picker uses the roots instead.
+				NativeSourcePaths []string `json:"nativeSourcePaths,omitempty"`
 			}
 			var fileRoots map[string]map[string]models.SnapshotSourceRoot
 			if len(snapshots) != 0 {
@@ -1590,7 +1606,7 @@ func handlerForExecutionInstanceWithReader(
 			}
 			response := make([]responseSnapshot, 0, len(snapshots))
 			for _, snapshot := range snapshots {
-				item := responseSnapshot{Snapshot: snapshot, MachineLabel: snapshot.PresentationMachineLabel}
+				item := responseSnapshot{Snapshot: snapshot, MachineLabel: snapshot.PresentationMachineLabel, NativeSourcePaths: snapshot.NativeSourcePaths}
 				for _, root := range snapshot.SourceRoots {
 					identity := models.WithSnapshotNativeRootIdentity(root).Identity
 					if _, file := fileRoots[snapshot.ID][identity]; file {

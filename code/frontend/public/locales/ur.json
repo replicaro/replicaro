@@ -439,6 +439,7 @@
       "one": "{count} میں سے {measured} کاموں کی پیمائش ہو چکی ہے",
       "other": "{count} میں سے {measured} کاموں کی پیمائش ہو چکی ہے"
     },
+    "ui.overview.clickToRefreshStats": "اعداد و شمار تازہ کرنے کے لیے کلک کریں۔",
     "ui.pages.overview.issues": "مسائل",
     "ui.pages.overview.active.operations": "فعال عمل",
     "ui.pages.overview.active.now": "ابھی فعال",
@@ -489,7 +490,7 @@
     "ui.pages.protect.controls.how.quickly.replicaro.finishes.backup.restore.integrity.check": "یہ طے کرتا ہے کہ Replicaro بیک اپ، بحالی، سالمیت کی جانچ اور جگہ خالی کرنے کے کام کتنی تیزی سے مکمل کرے۔ زیادہ رفتار کا مطلب CPU، میموری، ڈسک اور نیٹ ورک کا زیادہ استعمال ہے۔ زیادہ رفتار احتیاط سے مقرر کریں۔",
     "ui.pages.protect.upload.bandwidth.limit.mbps": "اپ لوڈ بینڈوڈتھ کی حد (Mbps)",
     "ui.pages.protect.download.bandwidth.limit.mbps": "ڈاؤن لوڈ بینڈوڈتھ کی حد (Mbps)",
-    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "یہ محدود کرتا ہے کہ اس کمپیوٹر پر بیک اپ انجن اس والٹ کا ڈیٹا کتنی تیزی سے بھیجے اور وصول کرے۔ کوئی حد نہ رکھنے کے لیے خانہ خالی چھوڑ دیں۔ نئی حد ان کاموں پر لاگو ہوتی ہے جو محفوظ کرنے کے بعد شروع ہوں۔ Restic اور Kopia حدیں اپنے اپنے طریقے سے لاگو کرتے ہیں، اس لیے اصل رفتار مختلف ہو سکتی ہے۔",
+    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "یہ محدود کرتا ہے کہ Replicaro اس والٹ کے کاموں کے لیے کتنی بینڈوڈتھ استعمال کر سکتا ہے۔ کوئی حد نہ رکھنے کے لیے خالی چھوڑ دیں۔",
     "ui.pages.protect.bandwidth.limit.too.small": "کم از کم 5 Mbps کی بینڈوڈتھ حد درج کریں، یا کوئی حد نہ رکھنے کے لیے خانہ خالی چھوڑ دیں۔",
     "ui.pages.protect.object.lock.activity": "آبجیکٹ لاک کی سرگرمی",
     "ui.pages.protect.active": "فعال",
@@ -1379,6 +1380,13 @@
     "ui.protect.sourceCheck.fileContinue": "منتخب فائل کے ساتھ جاری رکھیں",
     "ui.jobSource.tooltip": "کام کا ماخذ: {source}",
     "ui.components.directorypicker.notResponding.title": "فولڈر جواب نہیں دے رہا",
-    "ui.components.directorypicker.notResponding.body": "اس فولڈر نے 60 سیکنڈ میں جواب نہیں دیا۔ یقینی بنائیں کہ ڈرائیو یا نیٹ ورک شیئر منسلک ہے، پھر دوبارہ کوشش کریں۔"
+    "ui.components.directorypicker.notResponding.body": "اس فولڈر نے 60 سیکنڈ میں جواب نہیں دیا۔ یقینی بنائیں کہ ڈرائیو یا نیٹ ورک شیئر منسلک ہے، پھر دوبارہ کوشش کریں۔",
+    "ui.components.directorypicker.originalLocation": "اصل مقام",
+    "ui.components.directorypicker.originalLocationMissing": "اصل مقام {path} اس کمپیوٹر پر موجود نہیں ہے یا اس تک رسائی نہیں ہو سکتی۔ پہلے اسے بنائیں یا دستیاب کریں، پھر دوبارہ کوشش کریں۔",
+    "ui.components.directorypicker.originalLocationMultiple": "ایک سے زیادہ اصل مقامات ہیں: {paths}۔ خود ایک منتخب کریں۔",
+    "ui.components.directorypicker.originalLocationMore": {
+      "one": "اور {count} مزید",
+      "other": "اور {count} مزید"
+    }
   }
 }

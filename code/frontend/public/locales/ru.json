@@ -471,6 +471,7 @@
       "many": "Измерено заданий: {measured} из {count}",
       "other": "Измерено заданий: {measured} из {count}"
     },
+    "ui.overview.clickToRefreshStats": "Нажмите, чтобы обновить статистику.",
     "ui.pages.overview.issues": "Проблемы",
     "ui.pages.overview.active.operations": "Активные операции",
     "ui.pages.overview.active.now": "Активны сейчас",
@@ -521,7 +522,7 @@
     "ui.pages.protect.controls.how.quickly.replicaro.finishes.backup.restore.integrity.check": "Определяет, насколько быстро Replicaro завершает задания резервного копирования, восстановления, проверки целостности и освобождения места. Более высокая скорость означает более высокую нагрузку на процессор, память, диск и сеть. Повышайте скорость с осторожностью.",
     "ui.pages.protect.upload.bandwidth.limit.mbps": "Ограничение скорости отправки (Mbps)",
     "ui.pages.protect.download.bandwidth.limit.mbps": "Ограничение скорости скачивания (Mbps)",
-    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "Ограничивает скорость, с которой движок резервного копирования отправляет и получает данные этого хранилища на этом компьютере. Оставьте поле пустым, чтобы не задавать ограничение. Новое ограничение применяется к заданиям, которые начнутся после сохранения. Restic и Kopia применяют ограничения по-своему, поэтому фактическая скорость может отличаться.",
+    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "Ограничивает пропускную способность, которую Replicaro может использовать для заданий этого хранилища. Оставьте пустым, чтобы не задавать ограничение.",
     "ui.pages.protect.bandwidth.limit.too.small": "Введите ограничение скорости не менее 5 Mbps или оставьте поле пустым, чтобы не задавать ограничение.",
     "ui.pages.protect.object.lock.activity": "Активность блокировки объектов",
     "ui.pages.protect.active": "Активна",
@@ -1423,6 +1424,15 @@
     "ui.protect.sourceCheck.fileContinue": "Продолжить с выбранным файлом",
     "ui.jobSource.tooltip": "Источник задания: {source}",
     "ui.components.directorypicker.notResponding.title": "Папка не отвечает",
-    "ui.components.directorypicker.notResponding.body": "Эта папка не ответила в течение 60 секунд. Убедитесь, что диск или сетевой ресурс подключён, и повторите попытку."
+    "ui.components.directorypicker.notResponding.body": "Эта папка не ответила в течение 60 секунд. Убедитесь, что диск или сетевой ресурс подключён, и повторите попытку.",
+    "ui.components.directorypicker.originalLocation": "Исходное расположение",
+    "ui.components.directorypicker.originalLocationMissing": "Исходное расположение {path} не существует или недоступно на этом компьютере. Сначала создайте его или сделайте доступным, затем повторите попытку.",
+    "ui.components.directorypicker.originalLocationMultiple": "Исходных расположений несколько: {paths}. Выберите одно самостоятельно.",
+    "ui.components.directorypicker.originalLocationMore": {
+      "one": "и ещё {count}",
+      "few": "и ещё {count}",
+      "many": "и ещё {count}",
+      "other": "и ещё {count}"
+    }
   }
 }

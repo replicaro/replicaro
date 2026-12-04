@@ -1654,16 +1654,19 @@ func listSnapshotHeaders(ctx context.Context, manager engines.Engine, repo model
 //     (a removable drive unplugged during the refresh, a network share
 //     dropping), Restic exits 0 with `[]`, often with nothing useful on
 //     stderr. The same happens when the snapshots folder is missing.
-//   - With a local repository, when Restic can't read the snapshots folder,
-//     or a snapshot file it has no cached copy of, it prints "could not load
-//     snapshots: …" or `Ignoring "<id>": failed to load snapshot …` on
-//     stderr, exits 0, and lists only what it could load. With rclone's
-//     `local` backend (pinned rclone 1.75.1), an unreadable snapshot file
-//     gives the same `Ignoring` line after Restic's own load retries, but an
-//     unreadable snapshots folder gives `[]` with only rclone's own error on
-//     stderr, so it is handled like the empty listing above; a folder that
-//     stays unreadable is published as empty, the same as a missing one.
-//     Other rclone backends may report these failures differently.
+//   - With a local repository, when a Restic release before 0.20.0 can't
+//     read the snapshots folder, or a snapshot file it has no cached copy of,
+//     it prints "could not load snapshots: …" or `Ignoring "<id>": failed to
+//     load snapshot …` on stderr, exits 0, and lists only what it could load.
+//     Pinned Restic (0.20.0) exits 1 there instead, so that listing fails
+//     before it reaches this check; the warning rules below remain for a
+//     custom Restic binary older than the pinned one. With rclone's `local`
+//     backend (pinned rclone 1.76.0), pinned Restic also fails on an
+//     unreadable snapshot file, but an unreadable snapshots folder gives `[]`
+//     with only rclone's own error on stderr, so it is handled like the empty
+//     listing above; a folder that stays unreadable is published as empty, the
+//     same as a missing one. Other rclone backends may report these failures
+//     differently.
 //
 // Publishing such a listing deletes the missing snapshots and their file index
 // from the cache, so Restore and File History show an empty or shortened vault
@@ -1684,15 +1687,15 @@ func listSnapshotHeaders(ctx context.Context, manager engines.Engine, repo model
 //     more with the same command. Only a second exit 0 with `[]` (and no load
 //     warning) is accepted. Anything else is recorded as a failed refresh.
 //
-// The `Ignoring` rule is narrow on purpose. A snapshot file that was never
-// cached and can't be read (a permanently damaged file, say) gives that
-// warning on every listing. Retention removes a cached snapshot after most
-// backups, so refusing every warning-carrying listing that removes anything
-// would turn that one damaged, never-seen snapshot into a refresh failure
-// after every backup until the vault is repaired. Do not widen the rule back
-// to "any warning plus any removal" for that reason. A cached snapshot that
-// becomes unreadable still fails every refresh until the vault is repaired,
-// which is the true state.
+// The `Ignoring` rule is narrow on purpose. With an older Restic, a snapshot
+// file that was never cached and can't be read (a permanently damaged file,
+// say) gives that warning on every listing. Retention removes a cached
+// snapshot after most backups, so refusing every warning-carrying listing
+// that removes anything would turn that one damaged, never-seen snapshot into
+// a refresh failure after every backup until the vault is repaired. Do not
+// widen the rule back to "any warning plus any removal" for that reason. A
+// cached snapshot that becomes unreadable still fails every refresh until the
+// vault is repaired, which is the true state.
 //
 // A refused listing is recorded as a failed refresh: the cache, its applied
 // generation and its last reconciliation time stay unchanged, and the existing
@@ -1705,8 +1708,9 @@ func listSnapshotHeaders(ctx context.Context, manager engines.Engine, repo model
 //
 // Do not remove the second listing or loosen these rules without a product
 // decision: either change brings back the emptied-cache defect. The warning
-// texts and the ID in the `Ignoring` line are pinned by
-// TestRealResticSnapshotListingPremises in the engines package.
+// texts and the ID in the `Ignoring` line are Restic 0.19.1's;
+// TestRealResticSnapshotListingPremises in the engines package pins what the
+// pinned Restic does instead.
 func checkResticHeaderListing(ctx context.Context, db *sql.DB, repo models.Repository, manager engines.Engine,
 	session engines.SnapshotIndexSession, items []engines.SnapshotIndexItem) error {
 	warnings := engines.ResticSnapshotLoadWarnings(session)

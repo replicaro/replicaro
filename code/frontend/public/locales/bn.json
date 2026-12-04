@@ -439,6 +439,7 @@
       "one": "{count}টি জবের মধ্যে {measured}টি মাপা হয়েছে",
       "other": "{count}টি জবের মধ্যে {measured}টি মাপা হয়েছে"
     },
+    "ui.overview.clickToRefreshStats": "পরিসংখ্যান রিফ্রেশ করতে ক্লিক করুন।",
     "ui.pages.overview.issues": "সমস্যা",
     "ui.pages.overview.active.operations": "সক্রিয় অপারেশন",
     "ui.pages.overview.active.now": "এখন সক্রিয়",
@@ -489,7 +490,7 @@
     "ui.pages.protect.controls.how.quickly.replicaro.finishes.backup.restore.integrity.check": "Replicaro কত দ্রুত ব্যাকআপ, পুনরুদ্ধার, অখণ্ডতা পরীক্ষা ও স্থান খালি করার জব শেষ করবে তা নিয়ন্ত্রণ করে। বেশি গতি মানে CPU, মেমরি, ডিস্ক ও নেটওয়ার্কের বেশি ব্যবহার। সতর্কতার সঙ্গে বেশি গতি নির্ধারণ করুন।",
     "ui.pages.protect.upload.bandwidth.limit.mbps": "আপলোডের ব্যান্ডউইথ সীমা (Mbps)",
     "ui.pages.protect.download.bandwidth.limit.mbps": "ডাউনলোডের ব্যান্ডউইথ সীমা (Mbps)",
-    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "এই কম্পিউটারে ব্যাকআপ ইঞ্জিন এই ভল্টের ডেটা কত দ্রুত পাঠাবে ও গ্রহণ করবে তা সীমিত করে। কোনো সীমা না রাখতে ঘর খালি রাখুন। নতুন সীমা সেইসব জবে প্রযোজ্য, যেগুলো সংরক্ষণ করার পরে শুরু হয়। Restic ও Kopia নিজস্ব উপায়ে সীমা প্রয়োগ করে, তাই প্রকৃত গতি আলাদা হতে পারে।",
+    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "এই ভল্টের জবগুলোর জন্য Replicaro কতটা ব্যান্ডউইথ ব্যবহার করতে পারবে তা সীমিত করে। কোনো সীমা না রাখতে খালি রাখুন।",
     "ui.pages.protect.bandwidth.limit.too.small": "অন্তত ৫ Mbps ব্যান্ডউইথ সীমা লিখুন, অথবা কোনো সীমা না রাখতে ঘরটি খালি রাখুন।",
     "ui.pages.protect.object.lock.activity": "অবজেক্ট লকের কার্যকলাপ",
     "ui.pages.protect.active": "সক্রিয়",
@@ -1379,6 +1380,13 @@
     "ui.protect.sourceCheck.fileContinue": "নির্বাচিত ফাইল নিয়ে চালিয়ে যান",
     "ui.jobSource.tooltip": "জবের উৎস: {source}",
     "ui.components.directorypicker.notResponding.title": "ফোল্ডার সাড়া দিচ্ছে না",
-    "ui.components.directorypicker.notResponding.body": "এই ফোল্ডারটি ৬০ সেকেন্ডের মধ্যে সাড়া দেয়নি। ড্রাইভ বা নেটওয়ার্ক শেয়ারটি সংযুক্ত আছে কি না তা পরীক্ষা করুন, তারপর আবার চেষ্টা করুন।"
+    "ui.components.directorypicker.notResponding.body": "এই ফোল্ডারটি ৬০ সেকেন্ডের মধ্যে সাড়া দেয়নি। ড্রাইভ বা নেটওয়ার্ক শেয়ারটি সংযুক্ত আছে কি না তা পরীক্ষা করুন, তারপর আবার চেষ্টা করুন।",
+    "ui.components.directorypicker.originalLocation": "মূল অবস্থান",
+    "ui.components.directorypicker.originalLocationMissing": "মূল অবস্থান {path} এই কম্পিউটারে নেই বা অ্যাক্সেস করা যাচ্ছে না। আগে এটি তৈরি করুন বা উপলব্ধ করুন, তারপর আবার চেষ্টা করুন।",
+    "ui.components.directorypicker.originalLocationMultiple": "একাধিক মূল অবস্থান আছে: {paths}। নিজে একটি বেছে নিন।",
+    "ui.components.directorypicker.originalLocationMore": {
+      "one": "এবং আরও {count}টি",
+      "other": "এবং আরও {count}টি"
+    }
   }
 }

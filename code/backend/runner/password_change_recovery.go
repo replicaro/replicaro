@@ -372,7 +372,7 @@ func acquireVaultPasswordFence(ctx context.Context, repositoryID, operationUUID 
 // already removed any stale lock.
 //
 // The unlock also runs right after a `key passwd` in this process that
-// reported success. Pinned Restic 0.19.1 can finish `key passwd` with exit 0
+// reported success. Pinned Restic 0.20.0 can finish `key passwd` with exit 0
 // while failing to remove its own lock (it only warns "error while
 // unlocking"); without the unlock the candidate probe would then fail with
 // exit 11 and leave a finished change waiting for a Retry.

@@ -455,6 +455,7 @@
       "many": "Tarefas medidas: {measured} de {count}",
       "other": "Tarefas medidas: {measured} de {count}"
     },
+    "ui.overview.clickToRefreshStats": "Clique para atualizar as estatísticas.",
     "ui.pages.overview.issues": "Problemas",
     "ui.pages.overview.active.operations": "Operações ativas",
     "ui.pages.overview.active.now": "Ativas agora",
@@ -505,7 +506,7 @@
     "ui.pages.protect.controls.how.quickly.replicaro.finishes.backup.restore.integrity.check": "Controla a rapidez com que o Replicaro conclui tarefas de backup, restauração, verificação de integridade e liberação de espaço. Maior velocidade significa maior uso de CPU, memória, disco e rede. Configure velocidades mais altas com cuidado.",
     "ui.pages.protect.upload.bandwidth.limit.mbps": "Limite de largura de banda de upload (Mbps)",
     "ui.pages.protect.download.bandwidth.limit.mbps": "Limite de largura de banda de download (Mbps)",
-    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "Limita a velocidade com que o mecanismo de backup envia e recebe os dados deste cofre neste computador. Deixe um campo em branco para não ter limite. Um novo limite se aplica às tarefas que começarem depois que você salvar. O Restic e o Kopia aplicam os limites cada um à sua maneira, então as velocidades reais podem variar.",
+    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "Limita a largura de banda que o Replicaro pode usar nas tarefas deste cofre. Deixe em branco para não ter limite.",
     "ui.pages.protect.bandwidth.limit.too.small": "Digite um limite de largura de banda de pelo menos 5 Mbps ou deixe o campo em branco para não ter limite.",
     "ui.pages.protect.object.lock.activity": "Atividade do bloqueio de objetos",
     "ui.pages.protect.active": "Ativo",
@@ -1401,6 +1402,14 @@
     "ui.protect.sourceCheck.fileContinue": "Continuar com o arquivo selecionado",
     "ui.jobSource.tooltip": "Origem da tarefa: {source}",
     "ui.components.directorypicker.notResponding.title": "A pasta não está respondendo",
-    "ui.components.directorypicker.notResponding.body": "Esta pasta não respondeu em 60 segundos. Verifique se a unidade ou o compartilhamento de rede está conectado e tente novamente."
+    "ui.components.directorypicker.notResponding.body": "Esta pasta não respondeu em 60 segundos. Verifique se a unidade ou o compartilhamento de rede está conectado e tente novamente.",
+    "ui.components.directorypicker.originalLocation": "Local original",
+    "ui.components.directorypicker.originalLocationMissing": "O local original {path} não existe ou não pode ser acessado neste computador. Crie-o ou torne-o disponível primeiro e tente novamente.",
+    "ui.components.directorypicker.originalLocationMultiple": "Há mais de um local original: {paths}. Escolha um por conta própria.",
+    "ui.components.directorypicker.originalLocationMore": {
+      "one": "e mais {count}",
+      "many": "e mais {count}",
+      "other": "e mais {count}"
+    }
   }
 }

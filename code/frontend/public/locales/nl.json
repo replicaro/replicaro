@@ -439,6 +439,7 @@
       "one": "{measured} van {count} taak gemeten",
       "other": "{measured} van {count} taken gemeten"
     },
+    "ui.overview.clickToRefreshStats": "Klik om de statistieken te vernieuwen.",
     "ui.pages.overview.issues": "Problemen",
     "ui.pages.overview.active.operations": "Actieve bewerkingen",
     "ui.pages.overview.active.now": "Nu actief",
@@ -489,7 +490,7 @@
     "ui.pages.protect.controls.how.quickly.replicaro.finishes.backup.restore.integrity.check": "Bepaalt hoe snel Replicaro taken voor back-ups, herstel, integriteitscontroles en het vrijmaken van ruimte voltooit. Een hogere snelheid betekent meer CPU-, geheugen-, schijf- en netwerkgebruik. Wees voorzichtig met het instellen van hogere snelheden.",
     "ui.pages.protect.upload.bandwidth.limit.mbps": "Bandbreedtelimiet voor uploaden (Mbps)",
     "ui.pages.protect.download.bandwidth.limit.mbps": "Bandbreedtelimiet voor downloaden (Mbps)",
-    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "Beperkt hoe snel de back-upengine de gegevens van deze kluis op deze computer verstuurt en ontvangt. Laat een veld leeg voor geen limiet. Een nieuwe limiet geldt voor taken die starten nadat u hebt opgeslagen. Restic en Kopia passen limieten elk op hun eigen manier toe, dus de werkelijke snelheden kunnen verschillen.",
+    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "Beperkt hoeveel bandbreedte Replicaro kan gebruiken voor de taken van deze kluis. Laat leeg voor geen limiet.",
     "ui.pages.protect.bandwidth.limit.too.small": "Voer een bandbreedtelimiet van minimaal 5 Mbps in, of laat het veld leeg voor geen limiet.",
     "ui.pages.protect.object.lock.activity": "Activiteit van objectvergrendeling",
     "ui.pages.protect.active": "Actief",
@@ -1379,6 +1380,13 @@
     "ui.protect.sourceCheck.fileContinue": "Doorgaan met het geselecteerde bestand",
     "ui.jobSource.tooltip": "Bron van taak: {source}",
     "ui.components.directorypicker.notResponding.title": "Map reageert niet",
-    "ui.components.directorypicker.notResponding.body": "Deze map heeft niet binnen 60 seconden gereageerd. Controleer of de schijf of netwerkshare is verbonden en probeer het daarna opnieuw."
+    "ui.components.directorypicker.notResponding.body": "Deze map heeft niet binnen 60 seconden gereageerd. Controleer of de schijf of netwerkshare is verbonden en probeer het daarna opnieuw.",
+    "ui.components.directorypicker.originalLocation": "Oorspronkelijke locatie",
+    "ui.components.directorypicker.originalLocationMissing": "De oorspronkelijke locatie {path} bestaat niet of is niet toegankelijk op deze computer. Maak deze eerst aan of maak deze beschikbaar en probeer het daarna opnieuw.",
+    "ui.components.directorypicker.originalLocationMultiple": "Er is meer dan één oorspronkelijke locatie: {paths}. Kies er zelf een.",
+    "ui.components.directorypicker.originalLocationMore": {
+      "one": "en nog {count}",
+      "other": "en nog {count}"
+    }
   }
 }

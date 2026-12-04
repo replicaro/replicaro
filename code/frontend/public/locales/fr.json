@@ -455,6 +455,7 @@
       "many": "Tâches mesurées : {measured} sur {count}",
       "other": "Tâches mesurées : {measured} sur {count}"
     },
+    "ui.overview.clickToRefreshStats": "Cliquez pour actualiser les statistiques.",
     "ui.pages.overview.issues": "Problèmes",
     "ui.pages.overview.active.operations": "Opérations actives",
     "ui.pages.overview.active.now": "En cours maintenant",
@@ -505,7 +506,7 @@
     "ui.pages.protect.controls.how.quickly.replicaro.finishes.backup.restore.integrity.check": "Détermine la rapidité avec laquelle Replicaro termine les tâches de sauvegarde, de restauration, de contrôle d’intégrité et de récupération d’espace. Une vitesse plus élevée augmente l’utilisation du processeur, de la mémoire, du disque et du réseau. Choisissez les vitesses élevées avec prudence.",
     "ui.pages.protect.upload.bandwidth.limit.mbps": "Limite de bande passante montante (Mbps)",
     "ui.pages.protect.download.bandwidth.limit.mbps": "Limite de bande passante descendante (Mbps)",
-    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "Limite la vitesse à laquelle le moteur de sauvegarde envoie et reçoit les données de ce coffre sur cet ordinateur. Laissez un champ vide pour ne fixer aucune limite. Une nouvelle limite s’applique aux tâches qui démarrent après l’enregistrement. Restic et Kopia appliquent les limites chacun à sa manière, les vitesses réelles peuvent donc différer.",
+    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "Limite la bande passante que Replicaro peut utiliser pour les tâches de ce coffre. Laissez vide pour ne fixer aucune limite.",
     "ui.pages.protect.bandwidth.limit.too.small": "Saisissez une limite de bande passante d’au moins 5 Mbps, ou laissez le champ vide pour ne fixer aucune limite.",
     "ui.pages.protect.object.lock.activity": "Activité du verrouillage des objets",
     "ui.pages.protect.active": "Actif",
@@ -1401,6 +1402,14 @@
     "ui.protect.sourceCheck.fileContinue": "Continuer avec le fichier sélectionné",
     "ui.jobSource.tooltip": "Source de la tâche : {source}",
     "ui.components.directorypicker.notResponding.title": "Le dossier ne répond pas",
-    "ui.components.directorypicker.notResponding.body": "Ce dossier n’a pas répondu dans les 60 secondes. Vérifiez que le lecteur ou le partage réseau est connecté, puis réessayez."
+    "ui.components.directorypicker.notResponding.body": "Ce dossier n’a pas répondu dans les 60 secondes. Vérifiez que le lecteur ou le partage réseau est connecté, puis réessayez.",
+    "ui.components.directorypicker.originalLocation": "Emplacement d’origine",
+    "ui.components.directorypicker.originalLocationMissing": "L’emplacement d’origine {path} n’existe pas ou n’est pas accessible sur cet ordinateur. Créez-le ou rendez-le disponible d’abord, puis réessayez.",
+    "ui.components.directorypicker.originalLocationMultiple": "Il y a plus d’un emplacement d’origine : {paths}. Choisissez-en un vous-même.",
+    "ui.components.directorypicker.originalLocationMore": {
+      "one": "et {count} autre",
+      "many": "et {count} autres",
+      "other": "et {count} autres"
+    }
   }
 }

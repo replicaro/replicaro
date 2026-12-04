@@ -1387,11 +1387,16 @@ func (s Store) publishUnderLock(ctx context.Context, plaintext []byte, options P
 	}
 	publishArgs := []string{"copyto", sidecarRemote + pendingObject, sidecarRemote + canonical}
 	if options.CreateOnly {
-		// Pinned rclone's copyto --immutable can overwrite a differing destination.
+		// Pinned rclone's copyto --immutable never overwrites an existing
+		// destination: it refuses one that differs in size or modification time
+		// and skips the copy when both match (size alone where the backend keeps
+		// no modification times).
 		// The listing above is the create-only check, not a remote reservation.
 		// Another computer can publish between that check and this copy; that
-		// small race is known and accepted product behavior. The local UUID lock
-		// and exact readback still apply, without adding remote coordination.
+		// small race is known and accepted product behavior. Losing it fails
+		// here, or at the exact readback below when rclone skipped the copy. The
+		// local UUID lock and exact readback still apply, without adding remote
+		// coordination.
 		publishArgs = append(publishArgs, "--immutable")
 	} else {
 		publishArgs = append(publishArgs, "--ignore-times")
@@ -1844,7 +1849,21 @@ func translateRemote(repo models.Repository) (remoteConfig, error) {
 			"RCLONE_CONFIG_BASE_ASK_PASSWORD=false",
 			"RCLONE_CONFIG_BASE_KEY_USE_AGENT="+strconv.FormatBool(repo.ConnectorOptions["ssh_auth_sock"] != ""),
 			"RCLONE_CONFIG_BASE_KNOWN_HOSTS_FILE=", "RCLONE_CONFIG_BASE_HOST_KEYS=",
-			"RCLONE_CONFIG_BASE_PIN_HOST_KEY=false", "RCLONE_CONFIG_BASE_HOST_KEY_ALGORITHMS=")
+			"RCLONE_CONFIG_BASE_PIN_HOST_KEY=false", "RCLONE_CONFIG_BASE_HOST_KEY_ALGORITHMS=",
+			// Without a shell type, rclone runs shell commands on the server
+			// to detect one. It can't save the result for a remote defined
+			// through environment variables, so every call would detect again,
+			// and a server that refuses shell commands makes each call wait
+			// for that.
+			//
+			// "none" also disables hashing for this SFTP remote: rclone no longer
+			// md5-checks an upload, neither the sidecar's .partial before it is
+			// renamed into place nor the Kopia blob that rcat writes under its final
+			// name, and checks only its size. This is a known and accepted risk.
+			// Every write is still checked by reading it back, but a server that
+			// silently stores wrong bytes of the right size is only caught once the
+			// object is already in place.
+			"RCLONE_CONFIG_BASE_SHELL_TYPE=none")
 		if repo.ConnectorOptions["insecure_ignore_host_key"] != "true" {
 			home, homeErr := os.UserHomeDir()
 			if homeErr != nil || strings.TrimSpace(home) == "" {

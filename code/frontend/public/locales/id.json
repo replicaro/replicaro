@@ -423,6 +423,7 @@
     "ui.overview.jobsMeasured": {
       "other": "{measured} dari {count} tugas terukur"
     },
+    "ui.overview.clickToRefreshStats": "Klik untuk menyegarkan statistik.",
     "ui.pages.overview.issues": "Masalah",
     "ui.pages.overview.active.operations": "Operasi aktif",
     "ui.pages.overview.active.now": "Aktif sekarang",
@@ -473,7 +474,7 @@
     "ui.pages.protect.controls.how.quickly.replicaro.finishes.backup.restore.integrity.check": "Mengatur seberapa cepat Replicaro menyelesaikan tugas pencadangan, pemulihan, pemeriksaan integritas, dan pengosongan ruang. Kecepatan yang lebih tinggi berarti penggunaan CPU, memori, disk, dan jaringan yang lebih tinggi. Atur kecepatan yang lebih tinggi dengan hati-hati.",
     "ui.pages.protect.upload.bandwidth.limit.mbps": "Batas bandwidth unggah (Mbps)",
     "ui.pages.protect.download.bandwidth.limit.mbps": "Batas bandwidth unduh (Mbps)",
-    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "Membatasi seberapa cepat mesin pencadangan mengirim dan menerima data brankas ini di komputer ini. Biarkan kolom kosong agar tidak ada batas. Batas baru berlaku untuk tugas yang dimulai setelah Anda menyimpan. Restic dan Kopia menerapkan batas dengan caranya masing-masing, sehingga kecepatan sebenarnya bisa berbeda.",
+    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "Membatasi jumlah bandwidth yang dapat digunakan Replicaro untuk tugas brankas ini. Biarkan kosong agar tidak ada batas.",
     "ui.pages.protect.bandwidth.limit.too.small": "Masukkan batas bandwidth minimal 5 Mbps, atau biarkan kolom kosong agar tidak ada batas.",
     "ui.pages.protect.object.lock.activity": "Aktivitas penguncian objek",
     "ui.pages.protect.active": "Aktif",
@@ -1357,6 +1358,12 @@
     "ui.protect.sourceCheck.fileContinue": "Lanjutkan dengan file yang dipilih",
     "ui.jobSource.tooltip": "Sumber tugas: {source}",
     "ui.components.directorypicker.notResponding.title": "Folder tidak merespons",
-    "ui.components.directorypicker.notResponding.body": "Folder ini tidak merespons dalam 60 detik. Pastikan drive atau folder bersama jaringan tersambung, lalu coba lagi."
+    "ui.components.directorypicker.notResponding.body": "Folder ini tidak merespons dalam 60 detik. Pastikan drive atau folder bersama jaringan tersambung, lalu coba lagi.",
+    "ui.components.directorypicker.originalLocation": "Lokasi asli",
+    "ui.components.directorypicker.originalLocationMissing": "Lokasi asli {path} tidak ada atau tidak dapat diakses di komputer ini. Buat atau sediakan terlebih dahulu, lalu coba lagi.",
+    "ui.components.directorypicker.originalLocationMultiple": "Ada lebih dari satu lokasi asli: {paths}. Pilih salah satu sendiri.",
+    "ui.components.directorypicker.originalLocationMore": {
+      "other": "dan {count} lainnya"
+    }
   }
 }

@@ -439,6 +439,7 @@
       "one": "{measured} out of {count} job don measure",
       "other": "{measured} out of {count} jobs don measure"
     },
+    "ui.overview.clickToRefreshStats": "Click to refresh stats.",
     "ui.pages.overview.issues": "Issues",
     "ui.pages.overview.active.operations": "Operations wey dey active",
     "ui.pages.overview.active.now": "Active now",
@@ -489,7 +490,7 @@
     "ui.pages.protect.controls.how.quickly.replicaro.finishes.backup.restore.integrity.check": "E dey control how fast Replicaro go finish backup, restore, data integrity check, and jobs to free up space. Higher speed dey use more CPU, memory, disk, and network. Take care when you set higher speed.",
     "ui.pages.protect.upload.bandwidth.limit.mbps": "Upload bandwidth limit (Mbps)",
     "ui.pages.protect.download.bandwidth.limit.mbps": "Download bandwidth limit (Mbps)",
-    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "E dey limit how fast the backup engine dey send and receive this vault data for this computer. Leave field empty if you no want limit. New limit go apply to jobs wey start after you save. Restic and Kopia dey apply limits for their own way, so the real speed fit different.",
+    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "E dey limit how much bandwidth Replicaro fit use for this vault jobs. Leave am empty if you no want limit.",
     "ui.pages.protect.bandwidth.limit.too.small": "Enter bandwidth limit wey reach at least 5 Mbps, or leave the field empty if you no want limit.",
     "ui.pages.protect.object.lock.activity": "Object lock activity",
     "ui.pages.protect.active": "Active",
@@ -1379,6 +1380,13 @@
     "ui.protect.sourceCheck.fileContinue": "Continue with the file wey you select",
     "ui.jobSource.tooltip": "Job source: {source}",
     "ui.components.directorypicker.notResponding.title": "Folder no dey answer",
-    "ui.components.directorypicker.notResponding.body": "This folder no answer inside 60 seconds. Check say the drive or network share dey connected, then try again."
+    "ui.components.directorypicker.notResponding.body": "This folder no answer inside 60 seconds. Check say the drive or network share dey connected, then try again.",
+    "ui.components.directorypicker.originalLocation": "Original location",
+    "ui.components.directorypicker.originalLocationMissing": "The original location {path} no dey for this computer or e no fit open. Create am or make am available first, then try again.",
+    "ui.components.directorypicker.originalLocationMultiple": "Original location pass one: {paths}. Choose one by yourself.",
+    "ui.components.directorypicker.originalLocationMore": {
+      "one": "and {count} more",
+      "other": "and {count} more"
+    }
   }
 }

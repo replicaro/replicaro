@@ -15,9 +15,9 @@ except (OSError, KeyError, json.JSONDecodeError):
     app_version = "unknown"
 components = [
     {"name":"replicaro", "version":app_version, "type":"application"},
-    {"name":"restic", "version":"0.19.1", "type":"application", "scope":"required"},
+    {"name":"restic", "version":"0.20.0", "type":"application", "scope":"required"},
     {"name":"kopia", "version":"0.23.1", "type":"application", "scope":"required"},
-    {"name":"rclone", "version":"1.75.1", "type":"application", "scope":"required"},
+    {"name":"rclone", "version":"1.76.0", "type":"application", "scope":"required"},
 ]
 try:
     raw = subprocess.check_output(["go", "list", "-m", "-json", "all"], cwd=os.path.join(root, "backend"), text=True)

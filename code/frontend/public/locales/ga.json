@@ -487,6 +487,7 @@
       "many": "Jabanna tomhaiste: {measured} as {count}",
       "other": "Jabanna tomhaiste: {measured} as {count}"
     },
+    "ui.overview.clickToRefreshStats": "Cliceáil chun na staitisticí a athnuachan.",
     "ui.pages.overview.issues": "Fadhbanna",
     "ui.pages.overview.active.operations": "Oibríochtaí gníomhacha",
     "ui.pages.overview.active.now": "Gníomhach anois",
@@ -537,7 +538,7 @@
     "ui.pages.protect.controls.how.quickly.replicaro.finishes.backup.restore.integrity.check": "Rialaíonn sé cé chomh tapa agus a chríochnaíonn Replicaro jabanna cúltaca, athchóirithe, seiceála sláine agus athéilimh spáis. Ciallaíonn luas níos airde níos mó úsáide den LAP, den chuimhne, den diosca agus den líonra. Bí cúramach agus luasanna níos airde á socrú agat.",
     "ui.pages.protect.upload.bandwidth.limit.mbps": "Teorainn bandaleithid uaslódála (Mbps)",
     "ui.pages.protect.download.bandwidth.limit.mbps": "Teorainn bandaleithid íoslódála (Mbps)",
-    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "Cuireann sé teorainn le cé chomh tapa agus a sheolann agus a fhaigheann an t-inneall cúltaca sonraí an chruinneacháin seo ar an ríomhaire seo. Fág réimse folamh mura bhfuil teorainn uait. Baineann teorainn nua le jabanna a thosaíonn tar éis duit sábháil. Cuireann Restic agus Kopia teorainneacha i bhfeidhm ar a mbealach féin, mar sin d'fhéadfadh na luasanna iarbhír a bheith difriúil.",
+    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "Cuireann sé teorainn leis an méid bandaleithid is féidir le Replicaro a úsáid do jabanna an chruinneacháin seo. Fág folamh é mura bhfuil teorainn uait.",
     "ui.pages.protect.bandwidth.limit.too.small": "Cuir isteach teorainn bandaleithid 5 Mbps ar a laghad, nó fág an réimse folamh mura bhfuil teorainn uait.",
     "ui.pages.protect.object.lock.activity": "Gníomhaíocht glasála oibiachtaí",
     "ui.pages.protect.active": "Gníomhach",
@@ -1445,6 +1446,16 @@
     "ui.protect.sourceCheck.fileContinue": "Lean ar aghaidh leis an gcomhad roghnaithe",
     "ui.jobSource.tooltip": "Foinse an jab: {source}",
     "ui.components.directorypicker.notResponding.title": "Níl an fillteán ag freagairt",
-    "ui.components.directorypicker.notResponding.body": "Níor fhreagair an fillteán seo laistigh de 60 soicind. Seiceáil go bhfuil an tiomántán nó an chomhroinnt líonra ceangailte, agus ansin bain triail eile as."
+    "ui.components.directorypicker.notResponding.body": "Níor fhreagair an fillteán seo laistigh de 60 soicind. Seiceáil go bhfuil an tiomántán nó an chomhroinnt líonra ceangailte, agus ansin bain triail eile as.",
+    "ui.components.directorypicker.originalLocation": "Suíomh bunaidh",
+    "ui.components.directorypicker.originalLocationMissing": "Níl an suíomh bunaidh {path} ann nó ní féidir rochtain a fháil air ar an ríomhaire seo. Cruthaigh é nó cuir ar fáil é ar dtús, agus ansin bain triail eile as.",
+    "ui.components.directorypicker.originalLocationMultiple": "Tá níos mó ná suíomh bunaidh amháin ann: {paths}. Roghnaigh ceann acu tú féin.",
+    "ui.components.directorypicker.originalLocationMore": {
+      "one": "agus {count} eile",
+      "two": "agus {count} eile",
+      "few": "agus {count} eile",
+      "many": "agus {count} eile",
+      "other": "agus {count} eile"
+    }
   }
 }

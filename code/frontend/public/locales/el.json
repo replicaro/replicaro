@@ -439,6 +439,7 @@
       "one": "Μετρημένες εργασίες: {measured} από {count}",
       "other": "Μετρημένες εργασίες: {measured} από {count}"
     },
+    "ui.overview.clickToRefreshStats": "Κάντε κλικ για ανανέωση των στατιστικών.",
     "ui.pages.overview.issues": "Προβλήματα",
     "ui.pages.overview.active.operations": "Ενεργές λειτουργίες",
     "ui.pages.overview.active.now": "Ενεργές τώρα",
@@ -489,7 +490,7 @@
     "ui.pages.protect.controls.how.quickly.replicaro.finishes.backup.restore.integrity.check": "Ελέγχει πόσο γρήγορα ολοκληρώνει το Replicaro τις εργασίες δημιουργίας αντιγράφων ασφαλείας, επαναφοράς, ελέγχου ακεραιότητας και ανάκτησης χώρου. Υψηλότερη ταχύτητα σημαίνει μεγαλύτερη χρήση CPU, μνήμης, δίσκου και δικτύου. Ορίζετε υψηλότερες ταχύτητες με προσοχή.",
     "ui.pages.protect.upload.bandwidth.limit.mbps": "Όριο εύρους ζώνης αποστολής (Mbps)",
     "ui.pages.protect.download.bandwidth.limit.mbps": "Όριο εύρους ζώνης λήψης (Mbps)",
-    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "Περιορίζει πόσο γρήγορα η μηχανή αντιγράφων ασφαλείας στέλνει και λαμβάνει τα δεδομένα αυτού του θησαυροφυλακίου σε αυτόν τον υπολογιστή. Αφήστε ένα πεδίο κενό για να μην υπάρχει όριο. Ένα νέο όριο ισχύει για τις εργασίες που ξεκινούν μετά την αποθήκευση. Το Restic και το Kopia εφαρμόζουν τα όρια με τον δικό τους τρόπο, επομένως οι πραγματικές ταχύτητες μπορεί να διαφέρουν.",
+    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "Περιορίζει το εύρος ζώνης που μπορεί να χρησιμοποιεί το Replicaro για τις εργασίες αυτού του θησαυροφυλακίου. Αφήστε κενό για να μην υπάρχει όριο.",
     "ui.pages.protect.bandwidth.limit.too.small": "Εισαγάγετε όριο εύρους ζώνης τουλάχιστον 5 Mbps ή αφήστε το πεδίο κενό για να μην υπάρχει όριο.",
     "ui.pages.protect.object.lock.activity": "Δραστηριότητα κλειδώματος αντικειμένων",
     "ui.pages.protect.active": "Ενεργό",
@@ -1379,6 +1380,13 @@
     "ui.protect.sourceCheck.fileContinue": "Συνέχεια με το επιλεγμένο αρχείο",
     "ui.jobSource.tooltip": "Προέλευση εργασίας: {source}",
     "ui.components.directorypicker.notResponding.title": "Ο φάκελος δεν αποκρίνεται",
-    "ui.components.directorypicker.notResponding.body": "Αυτός ο φάκελος δεν αποκρίθηκε μέσα σε 60 δευτερόλεπτα. Ελέγξτε ότι η μονάδα δίσκου ή ο κοινόχρηστος πόρος δικτύου είναι συνδεδεμένος και, στη συνέχεια, δοκιμάστε ξανά."
+    "ui.components.directorypicker.notResponding.body": "Αυτός ο φάκελος δεν αποκρίθηκε μέσα σε 60 δευτερόλεπτα. Ελέγξτε ότι η μονάδα δίσκου ή ο κοινόχρηστος πόρος δικτύου είναι συνδεδεμένος και, στη συνέχεια, δοκιμάστε ξανά.",
+    "ui.components.directorypicker.originalLocation": "Αρχική τοποθεσία",
+    "ui.components.directorypicker.originalLocationMissing": "Η αρχική τοποθεσία {path} δεν υπάρχει ή δεν είναι προσβάσιμη σε αυτόν τον υπολογιστή. Δημιουργήστε την ή κάντε τη διαθέσιμη πρώτα και, στη συνέχεια, δοκιμάστε ξανά.",
+    "ui.components.directorypicker.originalLocationMultiple": "Υπάρχουν περισσότερες από μία αρχικές τοποθεσίες: {paths}. Επιλέξτε μία μόνοι σας.",
+    "ui.components.directorypicker.originalLocationMore": {
+      "one": "και {count} ακόμη",
+      "other": "και {count} ακόμη"
+    }
   }
 }

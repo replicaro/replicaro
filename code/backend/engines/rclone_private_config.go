@@ -215,7 +215,7 @@ func publishRcloneVaultConfig(staged, repositoryID string) (RcloneConfigActivati
 
 // removeRcloneConfigLeftovers deletes rclone's own temporary save files from a
 // vault folder, after a new config has been published there and when startup
-// cleans up the folder of a vault that no longer exists. Rclone 1.75.1
+// cleans up the folder of a vault that no longer exists. Rclone 1.76.0
 // saves a config by writing os.CreateTemp(dir, "rclone.conf") (that is,
 // rclone.conf<digits>), moving the old file to os.CreateTemp(dir,
 // "rclone.conf.old") (rclone.conf.old<digits>), renaming the new file into

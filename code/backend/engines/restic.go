@@ -64,8 +64,8 @@ func (e *resticEngine) descriptor(ctx context.Context) Descriptor {
 				d.Error = "Restic version output is not parseable"
 			} else {
 				d.Version = parsedVersion.String()
-				if e.custom && !semanticVersionEqual(version, "0.19.1") {
-					d.CompatibilityWarning = "Custom Restic version is outside the tested 0.19.1 range."
+				if e.custom && !semanticVersionEqual(version, "0.20.0") {
+					d.CompatibilityWarning = "Custom Restic version is outside the tested 0.20.0 range."
 				}
 			}
 		} else {
@@ -287,24 +287,29 @@ func (e *resticEngine) listSnapshots(ctx context.Context, repo models.Repository
 	return result, output, err
 }
 
-// Pinned Restic (0.19.1) still exits 0 from `restic snapshots` when it can't
-// load some snapshots, lists only what it could load, and may print one of
-// these lines on stderr:
+// Restic releases before 0.20.0 exit 0 from `restic snapshots` when they
+// can't load some snapshots, list only what they could load, and may print one
+// of these lines on stderr:
 //
 //	could not load snapshots: <error>
 //	Ignoring "<full snapshot id>": failed to load snapshot <short id>: <error>
 //
 // With a local repository, an unreadable snapshots folder gives the first line
 // and an unreadable snapshot file that Restic has no cached copy of gives the
-// second. With rclone's `local` backend (pinned rclone 1.75.1), an unreadable
-// snapshot file gives the second line after Restic's own load retries, but an
-// unreadable snapshots folder gives `[]` with only rclone's own error on
-// stderr, which these lines don't cover. Other rclone backends may report
-// these failures differently.
+// second. Pinned Restic (0.20.0) exits 1 in both cases instead, with nothing
+// on stdout, so the listing fails as a whole. With rclone's `local` backend
+// (pinned rclone 1.76.0), pinned Restic also fails on an unreadable snapshot
+// file after its own load retries, but an unreadable snapshots folder still
+// gives exit 0 and `[]` with only rclone's own error on stderr, which these
+// lines don't cover. Other rclone backends may report these failures
+// differently.
 //
-// These are Restic's own texts, matched exactly. The real-engine test
-// TestRealResticSnapshotListingPremises pins them; if a Restic update changes
-// the wording, that test must fail before this match is changed.
+// The lines are still matched because a custom Restic binary may be older than
+// the pinned one; Replicaro accepts it and only warns that it is outside the
+// tested version. Do not drop this match while such binaries are accepted.
+// These are Restic 0.19.1's texts, matched exactly.
+// TestRealResticSnapshotListingPremises pins what the pinned Restic does
+// instead; if a Restic update changes that, the test must fail first.
 const (
 	resticCouldNotLoadSnapshots = "could not load snapshots"
 	resticIgnoringSnapshot      = `Ignoring "`

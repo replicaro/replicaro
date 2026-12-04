@@ -455,6 +455,7 @@
       "many": "{measured} de {count} trabajos medidos",
       "other": "{measured} de {count} trabajos medidos"
     },
+    "ui.overview.clickToRefreshStats": "Haz clic para actualizar las estadísticas.",
     "ui.pages.overview.issues": "Incidencias",
     "ui.pages.overview.active.operations": "Operaciones activas",
     "ui.pages.overview.active.now": "Activas ahora",
@@ -505,7 +506,7 @@
     "ui.pages.protect.controls.how.quickly.replicaro.finishes.backup.restore.integrity.check": "Controla la rapidez con la que Replicaro termina los trabajos de copia de seguridad, restauración, comprobación de integridad y recuperación de espacio. Una velocidad mayor implica un mayor uso de CPU, memoria, disco y red. Configura velocidades más altas con precaución.",
     "ui.pages.protect.upload.bandwidth.limit.mbps": "Límite de ancho de banda de subida (Mbps)",
     "ui.pages.protect.download.bandwidth.limit.mbps": "Límite de ancho de banda de descarga (Mbps)",
-    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "Limita la velocidad con la que el motor de copia de seguridad envía y recibe los datos de esta bóveda en este equipo. Deja un campo vacío para no aplicar ningún límite. Un límite nuevo se aplica a los trabajos que empiecen después de guardar. Restic y Kopia aplican los límites a su manera, así que las velocidades reales pueden variar.",
+    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "Limita el ancho de banda que Replicaro puede usar para los trabajos de esta bóveda. Déjalo vacío para no aplicar ningún límite.",
     "ui.pages.protect.bandwidth.limit.too.small": "Introduce un límite de ancho de banda de al menos 5 Mbps o deja el campo vacío para no aplicar ningún límite.",
     "ui.pages.protect.object.lock.activity": "Actividad del bloqueo de objetos",
     "ui.pages.protect.active": "Activo",
@@ -1401,6 +1402,14 @@
     "ui.protect.sourceCheck.fileContinue": "Continuar con el archivo seleccionado",
     "ui.jobSource.tooltip": "Origen del trabajo: {source}",
     "ui.components.directorypicker.notResponding.title": "La carpeta no responde",
-    "ui.components.directorypicker.notResponding.body": "Esta carpeta no ha respondido en 60 segundos. Comprueba que la unidad o el recurso compartido de red estén conectados y vuelve a intentarlo."
+    "ui.components.directorypicker.notResponding.body": "Esta carpeta no ha respondido en 60 segundos. Comprueba que la unidad o el recurso compartido de red estén conectados y vuelve a intentarlo.",
+    "ui.components.directorypicker.originalLocation": "Ubicación original",
+    "ui.components.directorypicker.originalLocationMissing": "La ubicación original {path} no existe o no se puede acceder a ella en este equipo. Créala o haz que esté disponible primero y vuelve a intentarlo.",
+    "ui.components.directorypicker.originalLocationMultiple": "Hay más de una ubicación original: {paths}. Elige una por tu cuenta.",
+    "ui.components.directorypicker.originalLocationMore": {
+      "one": "y {count} más",
+      "many": "y {count} más",
+      "other": "y {count} más"
+    }
   }
 }

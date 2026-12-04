@@ -439,6 +439,7 @@
       "one": "{measured} von {count} Auftrag gemessen",
       "other": "{measured} von {count} Aufträgen gemessen"
     },
+    "ui.overview.clickToRefreshStats": "Klicken Sie, um die Statistik zu aktualisieren.",
     "ui.pages.overview.issues": "Probleme",
     "ui.pages.overview.active.operations": "Aktive Vorgänge",
     "ui.pages.overview.active.now": "Derzeit aktiv",
@@ -489,7 +490,7 @@
     "ui.pages.protect.controls.how.quickly.replicaro.finishes.backup.restore.integrity.check": "Legt fest, wie schnell Replicaro Sicherungs-, Wiederherstellungs-, Integritätsprüfungs- und Speicherplatzfreigabeaufträge abschließt. Eine höhere Geschwindigkeit beansprucht Prozessor, Arbeitsspeicher, Datenträger und Netzwerk stärker. Wählen Sie höhere Geschwindigkeiten mit Bedacht.",
     "ui.pages.protect.upload.bandwidth.limit.mbps": "Bandbreitengrenze beim Hochladen (Mbps)",
     "ui.pages.protect.download.bandwidth.limit.mbps": "Bandbreitengrenze beim Herunterladen (Mbps)",
-    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "Begrenzt, wie schnell die Sicherungs-Engine die Daten dieses Tresors auf diesem Computer sendet und empfängt. Lassen Sie ein Feld leer, um keine Grenze festzulegen. Eine neue Grenze gilt für Aufträge, die nach dem Speichern starten. Restic und Kopia wenden Grenzen auf ihre eigene Weise an, daher können die tatsächlichen Geschwindigkeiten abweichen.",
+    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "Begrenzt die Bandbreite, die Replicaro für die Aufträge dieses Tresors nutzen kann. Leer lassen, um keine Grenze festzulegen.",
     "ui.pages.protect.bandwidth.limit.too.small": "Geben Sie eine Bandbreitengrenze von mindestens 5 Mbps ein oder lassen Sie das Feld leer, um keine Grenze festzulegen.",
     "ui.pages.protect.object.lock.activity": "Aktivität der Objektsperre",
     "ui.pages.protect.active": "Aktiv",
@@ -1379,6 +1380,13 @@
     "ui.protect.sourceCheck.fileContinue": "Mit der ausgewählten Datei fortfahren",
     "ui.jobSource.tooltip": "Auftragsquelle: {source}",
     "ui.components.directorypicker.notResponding.title": "Ordner reagiert nicht",
-    "ui.components.directorypicker.notResponding.body": "Dieser Ordner hat nicht innerhalb von 60 Sekunden reagiert. Prüfen Sie, ob das Laufwerk oder die Netzwerkfreigabe verbunden ist, und versuchen Sie es dann erneut."
+    "ui.components.directorypicker.notResponding.body": "Dieser Ordner hat nicht innerhalb von 60 Sekunden reagiert. Prüfen Sie, ob das Laufwerk oder die Netzwerkfreigabe verbunden ist, und versuchen Sie es dann erneut.",
+    "ui.components.directorypicker.originalLocation": "Ursprünglicher Speicherort",
+    "ui.components.directorypicker.originalLocationMissing": "Der ursprüngliche Speicherort {path} existiert auf diesem Computer nicht oder ist nicht zugänglich. Legen Sie ihn zuerst an oder machen Sie ihn verfügbar und versuchen Sie es dann erneut.",
+    "ui.components.directorypicker.originalLocationMultiple": "Es gibt mehr als einen ursprünglichen Speicherort: {paths}. Wählen Sie selbst einen aus.",
+    "ui.components.directorypicker.originalLocationMore": {
+      "one": "und {count} weiterer",
+      "other": "und {count} weitere"
+    }
   }
 }

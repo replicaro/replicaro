@@ -439,6 +439,7 @@
       "one": "{measured} of {count} job measured",
       "other": "{measured} of {count} jobs measured"
     },
+    "ui.overview.clickToRefreshStats": "Click to refresh stats.",
     "ui.pages.overview.issues": "Issues",
     "ui.pages.overview.active.operations": "Active operations",
     "ui.pages.overview.active.now": "Active now",
@@ -489,7 +490,7 @@
     "ui.pages.protect.controls.how.quickly.replicaro.finishes.backup.restore.integrity.check": "Controls how quickly Replicaro finishes backup, restore, integrity check, and space reclamation jobs. Higher speed means higher CPU, memory, disk, and network use. Set higher speeds with caution.",
     "ui.pages.protect.upload.bandwidth.limit.mbps": "Upload bandwidth limit (Mbps)",
     "ui.pages.protect.download.bandwidth.limit.mbps": "Download bandwidth limit (Mbps)",
-    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "Limits how fast the backup engine sends and receives this vault's data on this computer. Leave a field empty for no limit. A new limit applies to jobs that start after you save. Restic and Kopia apply limits in their own way, so real speeds can differ.",
+    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "Limits the amount of bandwidth Replicaro can use for this vault's jobs. Leave empty for no limit.",
     "ui.pages.protect.bandwidth.limit.too.small": "Enter a bandwidth limit of at least 5 Mbps, or leave the field empty for no limit.",
     "ui.pages.protect.object.lock.activity": "Object lock activity",
     "ui.pages.protect.active": "Active",
@@ -1379,6 +1380,13 @@
     "ui.protect.sourceCheck.fileContinue": "Continue with the selected file",
     "ui.jobSource.tooltip": "Job source: {source}",
     "ui.components.directorypicker.notResponding.title": "Folder not responding",
-    "ui.components.directorypicker.notResponding.body": "This folder didn't respond within 60 seconds. Check that the drive or network share is connected, then try again."
+    "ui.components.directorypicker.notResponding.body": "This folder didn't respond within 60 seconds. Check that the drive or network share is connected, then try again.",
+    "ui.components.directorypicker.originalLocation": "Original location",
+    "ui.components.directorypicker.originalLocationMissing": "The original location {path} doesn't exist or cannot be accessed on this computer. Create it or make it available first, then try again.",
+    "ui.components.directorypicker.originalLocationMultiple": "There's more than one original location: {paths}. Choose one yourself.",
+    "ui.components.directorypicker.originalLocationMore": {
+      "one": "and {count} more",
+      "other": "and {count} more"
+    }
   }
 }

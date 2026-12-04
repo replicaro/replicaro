@@ -423,6 +423,7 @@
     "ui.overview.jobsMeasured": {
       "other": "{measured} daripada {count} tugas diukur"
     },
+    "ui.overview.clickToRefreshStats": "Klik untuk memuat semula statistik.",
     "ui.pages.overview.issues": "Isu",
     "ui.pages.overview.active.operations": "Operasi aktif",
     "ui.pages.overview.active.now": "Aktif sekarang",
@@ -473,7 +474,7 @@
     "ui.pages.protect.controls.how.quickly.replicaro.finishes.backup.restore.integrity.check": "Mengawal seberapa pantas Replicaro menyelesaikan tugas sandaran, pemulihan, semakan integriti dan pemerolehan semula ruang. Kelajuan lebih tinggi bermakna penggunaan CPU, memori, cakera dan rangkaian yang lebih tinggi. Tetapkan kelajuan lebih tinggi dengan berhati-hati.",
     "ui.pages.protect.upload.bandwidth.limit.mbps": "Had lebar jalur muat naik (Mbps)",
     "ui.pages.protect.download.bandwidth.limit.mbps": "Had lebar jalur muat turun (Mbps)",
-    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "Mengehadkan kelajuan enjin sandaran menghantar dan menerima data bilik kebal ini pada komputer ini. Biarkan medan kosong untuk tiada had. Had baharu dikenakan pada tugas yang bermula selepas anda menyimpan. Restic dan Kopia mengenakan had dengan cara masing-masing, jadi kelajuan sebenar mungkin berbeza.",
+    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "Mengehadkan jumlah lebar jalur yang boleh digunakan oleh Replicaro untuk tugas bilik kebal ini. Biarkan kosong untuk tiada had.",
     "ui.pages.protect.bandwidth.limit.too.small": "Masukkan had lebar jalur sekurang-kurangnya 5 Mbps, atau biarkan medan kosong untuk tiada had.",
     "ui.pages.protect.object.lock.activity": "Aktiviti kunci objek",
     "ui.pages.protect.active": "Aktif",
@@ -1357,6 +1358,12 @@
     "ui.protect.sourceCheck.fileContinue": "Teruskan dengan fail yang dipilih",
     "ui.jobSource.tooltip": "Sumber tugas: {source}",
     "ui.components.directorypicker.notResponding.title": "Folder tidak bertindak balas",
-    "ui.components.directorypicker.notResponding.body": "Folder ini tidak bertindak balas dalam masa 60 saat. Pastikan pemacu atau perkongsian rangkaian disambungkan, kemudian cuba lagi."
+    "ui.components.directorypicker.notResponding.body": "Folder ini tidak bertindak balas dalam masa 60 saat. Pastikan pemacu atau perkongsian rangkaian disambungkan, kemudian cuba lagi.",
+    "ui.components.directorypicker.originalLocation": "Lokasi asal",
+    "ui.components.directorypicker.originalLocationMissing": "Lokasi asal {path} tidak wujud atau tidak boleh diakses pada komputer ini. Ciptakannya atau jadikannya tersedia dahulu, kemudian cuba lagi.",
+    "ui.components.directorypicker.originalLocationMultiple": "Terdapat lebih daripada satu lokasi asal: {paths}. Pilih salah satu sendiri.",
+    "ui.components.directorypicker.originalLocationMore": {
+      "other": "dan {count} lagi"
+    }
   }
 }

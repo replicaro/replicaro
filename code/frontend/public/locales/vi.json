@@ -423,6 +423,7 @@
     "ui.overview.jobsMeasured": {
       "other": "Đã đo {measured}/{count} tác vụ"
     },
+    "ui.overview.clickToRefreshStats": "Nhấp để làm mới thống kê.",
     "ui.pages.overview.issues": "Vấn đề",
     "ui.pages.overview.active.operations": "Thao tác đang hoạt động",
     "ui.pages.overview.active.now": "Đang hoạt động",
@@ -473,7 +474,7 @@
     "ui.pages.protect.controls.how.quickly.replicaro.finishes.backup.restore.integrity.check": "Kiểm soát tốc độ Replicaro hoàn tất các tác vụ sao lưu, khôi phục, kiểm tra tính toàn vẹn và thu hồi dung lượng. Tốc độ cao hơn đồng nghĩa với việc sử dụng CPU, bộ nhớ, đĩa và mạng nhiều hơn. Hãy thận trọng khi đặt tốc độ cao hơn.",
     "ui.pages.protect.upload.bandwidth.limit.mbps": "Giới hạn băng thông tải lên (Mbps)",
     "ui.pages.protect.download.bandwidth.limit.mbps": "Giới hạn băng thông tải xuống (Mbps)",
-    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "Giới hạn tốc độ công cụ sao lưu gửi và nhận dữ liệu của kho sao lưu này trên máy tính này. Để trống một trường nếu không muốn giới hạn. Giới hạn mới áp dụng cho các tác vụ bắt đầu sau khi bạn lưu. Restic và Kopia áp dụng giới hạn theo cách riêng, nên tốc độ thực tế có thể khác nhau.",
+    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "Giới hạn lượng băng thông mà Replicaro có thể sử dụng cho các tác vụ của kho sao lưu này. Để trống nếu không muốn giới hạn.",
     "ui.pages.protect.bandwidth.limit.too.small": "Nhập giới hạn băng thông ít nhất 5 Mbps, hoặc để trống trường này nếu không muốn giới hạn.",
     "ui.pages.protect.object.lock.activity": "Hoạt động khóa đối tượng",
     "ui.pages.protect.active": "Đang hoạt động",
@@ -1357,6 +1358,12 @@
     "ui.protect.sourceCheck.fileContinue": "Tiếp tục với tệp đã chọn",
     "ui.jobSource.tooltip": "Nguồn tác vụ: {source}",
     "ui.components.directorypicker.notResponding.title": "Thư mục không phản hồi",
-    "ui.components.directorypicker.notResponding.body": "Thư mục này không phản hồi trong vòng 60 giây. Hãy kiểm tra xem ổ đĩa hoặc thư mục chia sẻ mạng đã được kết nối chưa, rồi thử lại."
+    "ui.components.directorypicker.notResponding.body": "Thư mục này không phản hồi trong vòng 60 giây. Hãy kiểm tra xem ổ đĩa hoặc thư mục chia sẻ mạng đã được kết nối chưa, rồi thử lại.",
+    "ui.components.directorypicker.originalLocation": "Vị trí gốc",
+    "ui.components.directorypicker.originalLocationMissing": "Vị trí gốc {path} không tồn tại hoặc không thể truy cập trên máy tính này. Hãy tạo vị trí đó hoặc làm cho vị trí đó khả dụng trước rồi thử lại.",
+    "ui.components.directorypicker.originalLocationMultiple": "Có nhiều hơn một vị trí gốc: {paths}. Hãy tự chọn một vị trí.",
+    "ui.components.directorypicker.originalLocationMore": {
+      "other": "và {count} vị trí khác"
+    }
   }
 }

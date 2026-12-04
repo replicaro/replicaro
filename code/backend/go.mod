@@ -1,6 +1,13 @@
 module github.com/local/replicaro
 
-go 1.26.10
+go 1.27.4
+
+// Go 1.27 changed this default so that SSL_CERT_FILE and SSL_CERT_DIR replace
+// the system's own certificate verification on Windows and macOS. Replicaro's
+// HTTPS requests (update check, webhooks) keep using the system verifier, as
+// the bundled Restic and rclone builds do, so one computer can't trust a
+// server for one part of the app and refuse it for another.
+godebug x509sslcertoverrideplatform=0
 
 require (
 	github.com/godbus/dbus/v5 v5.2.2

@@ -455,6 +455,7 @@
       "two": "משימות שנמדדו: {measured} מתוך {count}",
       "other": "משימות שנמדדו: {measured} מתוך {count}"
     },
+    "ui.overview.clickToRefreshStats": "לחצו כדי לרענן את הנתונים הסטטיסטיים.",
     "ui.pages.overview.issues": "בעיות",
     "ui.pages.overview.active.operations": "פעולות פעילות",
     "ui.pages.overview.active.now": "פעילות עכשיו",
@@ -505,7 +506,7 @@
     "ui.pages.protect.controls.how.quickly.replicaro.finishes.backup.restore.integrity.check": "קובע באיזו מהירות Replicaro מסיימת משימות גיבוי, שחזור, בדיקת תקינות ופינוי שטח. מהירות גבוהה יותר פירושה שימוש רב יותר במעבד, בזיכרון, בדיסק וברשת. הגדירו מהירויות גבוהות יותר בזהירות.",
     "ui.pages.protect.upload.bandwidth.limit.mbps": "מגבלת רוחב פס להעלאה (Mbps)",
     "ui.pages.protect.download.bandwidth.limit.mbps": "מגבלת רוחב פס להורדה (Mbps)",
-    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "מגביל את המהירות שבה מנוע הגיבוי שולח ומקבל את הנתונים של כספת זו במחשב זה. השאירו שדה ריק כדי שלא תהיה מגבלה. מגבלה חדשה חלה על משימות שמתחילות אחרי השמירה. Restic ו־Kopia מחילים מגבלות כל אחד בדרכו, ולכן המהירויות בפועל עשויות להיות שונות.",
+    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "מגביל את כמות רוחב הפס ש־Replicaro יכולה להשתמש בה עבור המשימות של כספת זו. השאירו ריק כדי שלא תהיה מגבלה.",
     "ui.pages.protect.bandwidth.limit.too.small": "הזינו מגבלת רוחב פס של 5 Mbps לפחות, או השאירו את השדה ריק כדי שלא תהיה מגבלה.",
     "ui.pages.protect.object.lock.activity": "פעילות נעילת אובייקטים",
     "ui.pages.protect.active": "פעיל",
@@ -1401,6 +1402,14 @@
     "ui.protect.sourceCheck.fileContinue": "המשך עם הקובץ שנבחר",
     "ui.jobSource.tooltip": "מקור המשימה: {source}",
     "ui.components.directorypicker.notResponding.title": "התיקייה אינה מגיבה",
-    "ui.components.directorypicker.notResponding.body": "תיקייה זו לא הגיבה בתוך 60 שניות. ודאו שהכונן או שיתוף הרשת מחוברים, ולאחר מכן נסו שוב."
+    "ui.components.directorypicker.notResponding.body": "תיקייה זו לא הגיבה בתוך 60 שניות. ודאו שהכונן או שיתוף הרשת מחוברים, ולאחר מכן נסו שוב.",
+    "ui.components.directorypicker.originalLocation": "המיקום המקורי",
+    "ui.components.directorypicker.originalLocationMissing": "המיקום המקורי {path} לא קיים או שאין אליו גישה במחשב הזה. צרו אותו או הפכו אותו לזמין קודם, ולאחר מכן נסו שוב.",
+    "ui.components.directorypicker.originalLocationMultiple": "יש יותר ממיקום מקורי אחד: {paths}. בחרו אחד בעצמכם.",
+    "ui.components.directorypicker.originalLocationMore": {
+      "one": "ועוד {count}",
+      "two": "ועוד {count}",
+      "other": "ועוד {count}"
+    }
   }
 }

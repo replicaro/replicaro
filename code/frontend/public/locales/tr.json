@@ -439,6 +439,7 @@
       "one": "{count} işten {measured} tanesi ölçüldü",
       "other": "{count} işten {measured} tanesi ölçüldü"
     },
+    "ui.overview.clickToRefreshStats": "İstatistikleri yenilemek için tıklayın.",
     "ui.pages.overview.issues": "Sorunlar",
     "ui.pages.overview.active.operations": "Etkin işlemler",
     "ui.pages.overview.active.now": "Şu anda etkin",
@@ -489,7 +490,7 @@
     "ui.pages.protect.controls.how.quickly.replicaro.finishes.backup.restore.integrity.check": "Replicaro uygulamasının yedekleme, geri yükleme, bütünlük kontrolü ve alan geri kazanımı işlerini ne kadar hızlı tamamlayacağını belirler. Daha yüksek hız, daha yüksek CPU, bellek, disk ve ağ kullanımı demektir. Daha yüksek hızları dikkatli ayarlayın.",
     "ui.pages.protect.upload.bandwidth.limit.mbps": "Yükleme bant genişliği sınırı (Mbps)",
     "ui.pages.protect.download.bandwidth.limit.mbps": "İndirme bant genişliği sınırı (Mbps)",
-    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "Yedekleme motorunun bu bilgisayarda bu kasanın verilerini ne kadar hızlı gönderip alacağını sınırlar. Sınır koymamak için alanı boş bırakın. Yeni bir sınır, kaydettikten sonra başlayan işlere uygulanır. Restic ve Kopia sınırları kendi yöntemleriyle uygular, bu nedenle gerçek hızlar farklılık gösterebilir.",
+    "ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data": "Replicaro'nun bu kasanın işleri için kullanabileceği bant genişliğini sınırlar. Sınır koymamak için boş bırakın.",
     "ui.pages.protect.bandwidth.limit.too.small": "En az 5 Mbps'lik bir bant genişliği sınırı girin veya sınır koymamak için alanı boş bırakın.",
     "ui.pages.protect.object.lock.activity": "Nesne kilidi etkinliği",
     "ui.pages.protect.active": "Etkin",
@@ -1379,6 +1380,13 @@
     "ui.protect.sourceCheck.fileContinue": "Seçilen dosyayla devam et",
     "ui.jobSource.tooltip": "İş kaynağı: {source}",
     "ui.components.directorypicker.notResponding.title": "Klasör yanıt vermiyor",
-    "ui.components.directorypicker.notResponding.body": "Bu klasör 60 saniye içinde yanıt vermedi. Sürücünün veya ağ paylaşımının bağlı olduğunu kontrol edin, ardından tekrar deneyin."
+    "ui.components.directorypicker.notResponding.body": "Bu klasör 60 saniye içinde yanıt vermedi. Sürücünün veya ağ paylaşımının bağlı olduğunu kontrol edin, ardından tekrar deneyin.",
+    "ui.components.directorypicker.originalLocation": "Özgün konum",
+    "ui.components.directorypicker.originalLocationMissing": "Özgün konum {path} bu bilgisayarda yok veya erişilemiyor. Önce oluşturun ya da erişilebilir hale getirin, ardından tekrar deneyin.",
+    "ui.components.directorypicker.originalLocationMultiple": "Birden fazla özgün konum var: {paths}. Birini kendiniz seçin.",
+    "ui.components.directorypicker.originalLocationMore": {
+      "one": "ve {count} tane daha",
+      "other": "ve {count} tane daha"
+    }
   }
 }

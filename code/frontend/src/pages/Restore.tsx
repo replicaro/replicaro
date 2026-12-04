@@ -4,7 +4,8 @@ import { Link, useNavigate, useParams } from "react-router-dom";
 
 import { displayPath, resticArchiveDisplayPath, resticNativeAddress } from "../nativePathDisplay";
 import { firstStrongIsolate, ltrIsolate } from "../services/rcloneRemote";
-import { jobSourceTooltip, managedSnapshotJob, pathWithinJob } from "../jobSourceDisplay";
+import { jobCurrentSource, jobSourceTooltip, managedSnapshotJob, pathWithinJob } from "../jobSourceDisplay";
+import { isWindowsPath, originalLocations, pathName, snapshotRootIsFile, snapshotSourcePaths, type OriginalItem } from "../originalLocation";
 import { JobSourceLabel } from "../components/JobSourceLabel";
 import { DirectoryField } from "../components/DirectoryPicker";
 import { FileDownloadButton } from "../components/FileDownloadButton";
@@ -46,7 +47,26 @@ const browsePageState = (result: SnapshotFilesPage, offset: number, count: numbe
 	const nextOffset = Number.isSafeInteger(result.nextOffset) ? Number(result.nextOffset) : offset + count;
 	return { hasMore: result.hasMore === true && nextOffset > offset, nextOffset, loading: false };
 };
-type RestoreChoice = { kind: "snapshot"; repositoryId: string; snapshot: Snapshot; path: string; nativeRootId?: string };
+// folder marks the containing folder restored after a refused file name;
+// every other non-empty path is a file chosen in Browse.
+type RestoreChoice = { kind: "snapshot"; repositoryId: string; snapshot: Snapshot; path: string; nativeRootId?: string; folder?: boolean };
+
+// What the destination picker's Original location row opens (see
+// originalLocation.ts). A file chosen in Browse opens the folder that held
+// it. A whole backup opens its source folder, or the folder that held a
+// single-file source; a backup that recorded several sources has several
+// original locations.
+function restoreOriginalItems(choice: RestoreChoice, job: BackupJob | undefined): OriginalItem[] {
+	const { snapshot } = choice;
+	const jobSource = job ? jobCurrentSource(job) : undefined;
+	if (choice.path) {
+		const root = snapshot.sourceRoots?.find((item) => item.nativeRootId === choice.nativeRootId);
+		return root ? [{ root: root.path, path: choice.path, isFile: !choice.folder, jobSource, nativeSourcePaths: snapshotSourcePaths(snapshot) }] : [];
+	}
+	const sources = snapshotSourcePaths(snapshot);
+	if (job) return [{ root: sources[0] ?? "", path: "", isFile: job.sourceKind === "file" || snapshotRootIsFile(snapshot, sources[0] ?? ""), jobSource }];
+	return sources.map((source) => ({ root: source, path: "", isFile: snapshotRootIsFile(snapshot, source) }));
+}
 
 function readPageSize() {
 	try {
@@ -55,10 +75,6 @@ function readPageSize() {
 	} catch {
 		return PAGE_SIZE;
 	}
-}
-
-function isWindowsPath(value: string) {
-	return /^[A-Za-z]:[\\/]/.test(value) || value.startsWith("\\\\");
 }
 
 function dateKey(value: string | Date) {
@@ -830,7 +846,7 @@ function RestoreRoute() {
 	// and overwrite choice.
 	const restoreContainingFolder = () => {
 		if (!restoring || !nameRefusalFolder) return;
-		const folderChoice = { ...restoring, path: nameRefusalFolder };
+		const folderChoice = { ...restoring, path: nameRefusalFolder, folder: true };
 		setRestoring(folderChoice);
 		void doRestore(folderChoice);
 	};
@@ -861,6 +877,13 @@ function RestoreRoute() {
 		: lastCrumb === undefined ? browsingJob ? browsingJob.name : displayPath(browsing.root.path) || "/"
 		: associatedWindowsBreadcrumb && crumbs.length === 1 && !browsingJob ? `${lastCrumb}:` : lastCrumb;
 	const restoringJob = restoring ? managedSnapshotJob(restoring.snapshot, jobs) : undefined;
+	const restoringOriginalItems = restoring ? restoreOriginalItems(restoring, restoringJob) : [];
+	const restoringOriginalLocations = restoringOriginalItems.length ? originalLocations(restoringOriginalItems) : undefined;
+	// Browse for a whole file root picks a folder; the box then gets the
+	// file's own name after it.
+	const restoringFileName = restoringFileRoot && restoring
+		? pathName(restoringJob ? jobCurrentSource(restoringJob) : snapshotSourcePaths(restoring.snapshot)[0] ?? "")
+		: undefined;
 
     return (
         <div className="page restore-page">
@@ -1081,8 +1104,8 @@ function RestoreRoute() {
 					<label className="field">
 						<span>{restoringFileRoot ? t("ui.pages.restore.destination.file") : t("ui.pages.restore.destination.folder")}</span>
 						{restoringFileRoot
-							? <input dir="ltr" value={restoreTarget} onChange={(event) => setRestoreTarget(event.target.value)} aria-label={t("ui.pages.restore.destination.file")} />
-							: <DirectoryField value={restoreTarget} onChange={setRestoreTarget} ariaLabel={t("ui.pages.restore.destination.folder")} placeholder={restoringKopiaSelectedFile ? t("ui.restore.chooseExistingFolder") : undefined} />}
+							? <DirectoryField value={restoreTarget} onChange={setRestoreTarget} ariaLabel={t("ui.pages.restore.destination.file")} originalLocations={restoringOriginalLocations} fileName={restoringFileName} />
+							: <DirectoryField value={restoreTarget} onChange={setRestoreTarget} ariaLabel={t("ui.pages.restore.destination.folder")} placeholder={restoringKopiaSelectedFile ? t("ui.restore.chooseExistingFolder") : undefined} originalLocations={restoringOriginalLocations} />}
 						{restoringFileRoot && <small>{t("ui.pages.restore.enter.the.full.destination.path.including.the.filename")}</small>}
                     </label>
                     {(restoreCapability(repos?.find((repo) => repo.id === restoring.repositoryId), engines)?.conflictModes.length ?? 0) > 1 &&

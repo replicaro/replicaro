@@ -1841,6 +1841,10 @@
       "mode": "100644"
     },
     {
+      "path": "code/frontend/src/originalLocation.ts",
+      "mode": "100644"
+    },
+    {
       "path": "code/frontend/src/pages/FindFile.tsx",
       "mode": "100644"
     },

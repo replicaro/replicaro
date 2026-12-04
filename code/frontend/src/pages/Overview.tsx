@@ -305,54 +305,65 @@ function operationLogPageLabel(page: OperationLogResponse) {
 // Protect page's vault and job cards show (Repository.vaultSizeBytes,
 // BackupJob.sizeBytes) from the lists the dashboard already loads, and format
 // the sum the same way (readableSize). Showing the sums starts no measurement
-// and no request of its own. The one deliberate exception is the Vaults' Size
-// tile's "Refresh stats now" (VaultSizeStats below), which asks for a refresh
-// only when it is clicked, so opening or reloading the dashboard still never
-// fans out to every vault. The Protected Data tile has no such action: a
-// job's size is taken from its own backups' output and has nothing to
-// refresh. A vault or job that was never measured has no size and is left
-// out, so the sum covers only part of them; the tooltip says how many were
-// measured, so a partial sum isn't read as the whole. With nothing measured
-// the tile shows a dash. On a right-to-left page the value keeps its number
-// before its unit ("1.8 TB", not "TB 1.8"). Anything else the tile shows
-// (children) goes below the link, since a button can't sit inside one.
-function SizeTile({ to, sizes, label, measuredText, children }: { to: string; sizes: Array<number | null | undefined>; label: string; measuredText: (measured: number, count: number) => string; children?: ReactNode }) {
+// and no request of its own. The one deliberate exception is a click on the
+// Vaults' Size tile (refresh below), which asks for a refresh of every vault;
+// only the click does, so opening or reloading the dashboard still never fans
+// out to every vault. The Protected Data tile has no such action: a job's
+// size is taken from its own backups' output and has nothing to refresh. A
+// vault or job that was never measured has no size and is left out, so the
+// sum covers only part of them; the tooltip says how many were measured, so a
+// partial sum isn't read as the whole. With nothing measured the tile shows a
+// dash. On a right-to-left page the value keeps its number before its unit
+// ("1.8 TB", not "TB 1.8").
+//
+// detail is one more tooltip line (the Vaults' Size tile's "Size Stats
+// Updated" time); it goes under the measured count when both are shown.
+//
+// refresh turns the whole tile into the vault cards' "Refresh stats now" for
+// every vault at once. While no refresh is running the tile is a button that
+// calls onClick, and its tooltip ends with "Click to refresh stats.". While
+// any vault's refresh is running or waiting, whoever started it, the tile is
+// the plain link to the vault cards again, where each vault's progress and
+// failures are shown, so a second click can't start another refresh. Its
+// tooltip then opens with "Refreshing stats…", over the same measured count
+// and stats line, and the value pulses in the running colour
+// (.overview-size-refreshing in index.css). Either way the tile keeps its
+// value and label as they are and its name stays "<value> <label>".
+//
+// running comes with the dashboard figures (vaultSizeRefreshing) on the
+// page's regular reload, so the tile has no timer of its own and keeps no
+// record of the refreshes it asked for: the server already knows which are
+// running, and a second copy here would only drift from it.
+function SizeTile({ to, sizes, label, measuredText, detail, refresh }: { to: string; sizes: Array<number | null | undefined>; label: string; measuredText: (measured: number, count: number) => string; detail?: string; refresh?: { running: boolean; onClick: () => void } }) {
 	const measured = sizes.filter((size): size is number => typeof size === "number");
 	const value = measured.length ? readableSize(measured.reduce((sum, size) => sum + size, 0)) : "—";
-	const link = <Link to={to} aria-label={`${value} ${label}`}><strong><bdi dir="ltr">{value}</bdi></strong><span>{label}</span></Link>;
-	return <div className="overview-size-stat">{measured.length < sizes.length
-		? <Tooltip content={measuredText(measured.length, sizes.length)}>{link}</Tooltip>
-		: link}{children}</div>;
+	const partial = measured.length < sizes.length ? measuredText(measured.length, sizes.length) : "";
+	const running = refresh?.running === true;
+	const lines = (running
+		? [t("ui.protect.statsRefreshing"), partial, detail]
+		: [partial, detail, refresh ? t("ui.overview.clickToRefreshStats") : ""]).filter((line): line is string => Boolean(line));
+	// Line breaks, not separate elements: every span in a tile is styled as a label.
+	const tooltip = lines.length ? <>{lines.flatMap((line, index) => index ? [<br key={index} />, line] : [line])}</> : null;
+	const face = <><strong className={running ? "overview-size-refreshing" : undefined}><bdi dir="ltr">{value}</bdi></strong><span>{label}</span></>;
+	const control = refresh && !running
+		? <button type="button" className="overview-stat-link" aria-label={`${value} ${label}`} onClick={refresh.onClick}>{face}</button>
+		: <Link to={to} aria-label={`${value} ${label}`}>{face}</Link>;
+	return <div className="overview-size-stat">{tooltip ? <Tooltip content={tooltip}>{control}</Tooltip> : control}</div>;
 }
 
 // An unreadable time counts as the oldest; it then shows as "—", as it would
 // on its vault card.
 const measuredTime = (value: string) => parseTime(value)?.getTime() ?? -Infinity;
 
-// VaultSizeStats is the two small lines under the Vaults' Size tile, worded and
-// styled like the stats lines of a vault card on the Protect page. The time is
-// the oldest measurement among the vaults that have one, so it says how old the
-// oldest part of the sum may be; never-measured vaults are left out of it, as
-// they are of the sum.
-//
-// While any vault's size refresh is running or waiting, whoever started it,
-// "Refreshing stats…" takes the action's place and links to the vault cards,
-// which show each vault's progress and failures; the tile shows neither. That
-// state comes with the dashboard figures (vaultSizeRefreshing) on the page's
-// regular reload, so the tile has no timer of its own and keeps no record of
-// the refreshes it asked for: the server already knows which are running, and
-// a second copy here would only drift from it.
-function VaultSizeStats({ repos, refreshing, onRefresh }: { repos: Repository[]; refreshing: boolean; onRefresh: () => void }) {
+// vaultSizeStatsUpdated is the "Size Stats Updated" line of the Vaults' Size
+// tile's tooltip, worded like the stats line of a vault card on the Protect
+// page. The time is the oldest measurement among the vaults that have one, so
+// it says how old the oldest part of the sum may be; never-measured vaults are
+// left out of it, as they are of the sum.
+function vaultSizeStatsUpdated(repos: Repository[]) {
 	const oldest = repos.map((repo) => repo.vaultSizeMeasuredAt).filter(Boolean)
 		.reduce((current, value) => !current || measuredTime(value) < measuredTime(current) ? value : current, "");
-	return <div className="overview-size-meta">
-		<small>{t("ui.protect.sizeStatsUpdated", { time: oldest ? timeAgo(oldest) : t("ui.protect.notMeasuredYet") })}</small>
-		{refreshing
-			? <Link className="overview-size-refresh" to="/protect#vaults">{t("ui.protect.statsRefreshing")}</Link>
-			: <Tooltip content={t("ui.pages.protect.replicaro.periodically.refreshes.vault.size.stats.you.can.force.a.refr")}>
-				<button type="button" className="overview-size-refresh" aria-label={t("ui.pages.protect.refresh.stats.now")} onClick={onRefresh}>{t("ui.pages.protect.refresh.stats.now")}</button>
-			</Tooltip>}
-	</div>;
+	return t("ui.protect.sizeStatsUpdated", { time: oldest ? timeAgo(oldest) : t("ui.protect.notMeasuredYet") });
 }
 
 // A damaged record can have a time the page can't read, or no title, message
@@ -1440,8 +1451,8 @@ export default function Overview() {
             setReviewingIssues(false);
         }
     };
-	// "Refresh stats now" on the Vaults' Size tile sends the vault card's forced
-	// refresh for every vault in the list, then runs the regular reload once
+	// A click on the Vaults' Size tile sends the vault card's forced refresh
+	// for every vault in the list, then runs the regular reload once
 	// (timelineReloadKey reruns the whole reload: figures, jobs, vaults and
 	// timeline). The reload waits until every request has returned, because
 	// the server marks a refresh as waiting before it answers, so that reload
@@ -1615,10 +1626,10 @@ export default function Overview() {
                     )}
                     <div className="overview-stats">
                         <div><Link to="/protect#vaults"><strong>{formatDisplayNumber(stats?.repositoryCount ?? repos.length)}</strong><span>{t("ui.pages.overview.vaults")}</span></Link></div>
-                        <SizeTile to="/protect#vaults" sizes={repos.map((repo) => repo.vaultSizeBytes)} label={t("ui.overview.vaultsSize")} measuredText={(measured, count) => t("ui.overview.vaultsMeasured", { measured, count })}>
-                            {/* With no vault there is nothing measured and nothing to refresh, so the tile shows only its dash. */}
-                            {repos.length > 0 && <VaultSizeStats repos={repos} refreshing={Boolean(stats?.vaultSizeRefreshing)} onRefresh={refreshVaultSizes} />}
-                        </SizeTile>
+                        {/* With no vault there is nothing measured and nothing to refresh, so the tile is only a link showing its dash. */}
+                        <SizeTile to="/protect#vaults" sizes={repos.map((repo) => repo.vaultSizeBytes)} label={t("ui.overview.vaultsSize")} measuredText={(measured, count) => t("ui.overview.vaultsMeasured", { measured, count })}
+                            detail={repos.length > 0 ? vaultSizeStatsUpdated(repos) : undefined}
+                            refresh={repos.length > 0 ? { running: Boolean(stats?.vaultSizeRefreshing), onClick: refreshVaultSizes } : undefined} />
                         <div><Link to="/protect#jobs"><strong>{formatDisplayNumber(stats?.jobCount ?? jobs.length)}</strong><span>{t("ui.pages.overview.jobs.2")}</span></Link></div>
                         <SizeTile to="/protect#jobs" sizes={jobs.map((job) => job.sizeBytes)} label={t("ui.overview.protectedData")} measuredText={(measured, count) => t("ui.overview.jobsMeasured", { measured, count })} />
                         <div className="ok"><strong>{formatDisplayNumber(stats?.successfulRuns ?? 0)}</strong><span>{t("ui.pages.overview.runs.ok")}</span></div>

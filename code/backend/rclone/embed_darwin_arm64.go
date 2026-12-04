@@ -11,5 +11,5 @@ var targetAssets embed.FS
 
 func init() { embeddedUnixAssets = targetAssets }
 func embeddedBinarySHA256() string {
-	return "bfe4a146980f07de56e7dc0115cf562aaad5c81fd10ef9b0f36f777eba0ab031"
+	return "da7c43d491e41966f4af7f5f4ac34f7dac2c8866e3675393ef0316ebc57ccd42"
 }

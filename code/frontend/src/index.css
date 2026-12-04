@@ -1171,12 +1171,20 @@ button.protection-ring { cursor: pointer; }
     text-align: center;
 }
 
+/* The stat tiles that are buttons (Vaults' Size and Issues) stay put under
+   the pointer and when pressed, like the link tiles beside them, instead of
+   lifting and shrinking as other buttons do. */
 .overview-stat-link:hover:not(:disabled) {
     box-shadow: none;
+    transform: none;
 }
 
-/* The size tiles' tooltip is a span inside the tile's link; keep the tile
-   label's spacing off it. */
+.overview-stat-link:active:not(:disabled) {
+    transform: none;
+}
+
+/* The size tiles' tooltip is a span inside the tile's link or button; keep
+   the tile label's spacing off it. */
 .overview-stats .tooltip-popup {
     margin-top: 0;
 }
@@ -1184,40 +1192,18 @@ button.protection-ring { cursor: pointer; }
 .overview-stats .ok strong { color: var(--ok); }
 .overview-stats .danger strong { color: var(--danger); }
 
-/* The Vaults' Size tile's two small lines under its link, styled like the
-   stats lines of a Protect vault card (.vault-size-meta). */
-.overview-size-meta {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 3px;
-    margin-top: 6px;
+/* While a vault size refresh runs, the Vaults' Size value pulses in the
+   colour the app uses for running work: it fades to 0.35 and back, a full
+   cycle every 1.6 s. It is a running indicator, so it keeps moving with
+   reduced motion too (see the prefers-reduced-motion block). */
+.overview-stats strong.overview-size-refreshing {
+    color: var(--running);
+    animation: overview-size-pulse 0.8s ease-in-out infinite alternate;
 }
 
-.overview-size-meta small,
-.overview-size-meta .overview-size-refresh {
-    display: block;
-    margin: 0;
-    color: var(--text-faint);
-    font-family: inherit;
-    font-size: 11px;
-}
-
-.overview-size-meta .overview-size-refresh {
-    padding: 0;
-    border: 0;
-    background: transparent;
-    cursor: pointer;
-    line-height: inherit;
-    text-decoration: underline;
-    text-decoration-color: transparent;
-    text-underline-offset: 3px;
-}
-
-.overview-size-meta .overview-size-refresh:hover,
-.overview-size-meta .overview-size-refresh:focus-visible {
-    color: var(--text-muted);
-    text-decoration-color: currentColor;
+@keyframes overview-size-pulse {
+    from { opacity: 1; }
+    to { opacity: 0.35; }
 }
 
 .active-operations {
@@ -3133,7 +3119,8 @@ select option {
     border-radius: 10px;
 }
 
-.directory-list > button {
+.directory-list > button,
+.directory-up-row > button {
     display: flex;
     width: 100%;
     align-items: center;
@@ -3147,7 +3134,8 @@ select option {
     text-align: left;
 }
 
-.directory-list > button:hover {
+.directory-list > button:hover,
+.directory-up-row > button:hover {
     background: var(--surface);
 }
 
@@ -3156,13 +3144,38 @@ select option {
     background: color-mix(in srgb, var(--accent) 7%, transparent);
 }
 
-.directory-list > .directory-up {
+.directory-list > .directory-up,
+.directory-up-row > .directory-up {
     color: var(--accent);
     font-weight: 600;
 }
 
-.directory-list > .directory-up svg {
+.directory-list > .directory-up svg,
+.directory-up-row > .directory-up svg {
     flex: 0 0 auto;
+}
+
+/* The restore picker's top row: Original location, then Up one level, each a
+   list button of its own. The row carries the divider below it, so there is
+   none between the two; a long label wraps within its button. */
+.directory-list > .directory-up-row {
+    display: flex;
+    flex-wrap: wrap;
+    border-bottom: 1px solid var(--rule-soft);
+}
+
+.directory-up-row > button {
+    width: auto;
+    min-width: 0;
+    border-bottom: 0;
+    overflow-wrap: anywhere;
+    text-align: start;
+}
+
+/* A long path in the picker's own messages breaks rather than widening the
+   dialog. */
+.directory-error-path {
+    overflow-wrap: anywhere;
 }
 
 /* Restore */
@@ -5400,6 +5413,11 @@ select option {
     .pacman-motion::before,
     .pacman-motion::after {
         animation-duration: 0.46s !important;
+        animation-iteration-count: infinite !important;
+    }
+
+    .overview-stats strong.overview-size-refreshing {
+        animation-duration: 0.8s !important;
         animation-iteration-count: infinite !important;
     }
 }

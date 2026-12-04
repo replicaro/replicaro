@@ -2,23 +2,23 @@
   "engines": [
     {
       "id": "restic",
-      "version": "0.19.1",
-      "reviewedAt": "2026-07-16",
-      "latestStableObserved": "0.19.1",
-      "source": "https://github.com/restic/restic/releases/tag/v0.19.1",
-      "archive": "https://github.com/restic/restic/releases/download/v0.19.1/restic_0.19.1_windows_amd64.zip",
-      "archiveSha256": "da948ad707ed690426473aaba2046cd61f8f90f6f0e7dab6be0d5796531de67d",
+      "version": "0.20.0",
+      "reviewedAt": "2026-12-03",
+      "latestStableObserved": "0.20.0",
+      "source": "https://github.com/restic/restic/releases/tag/v0.20.0",
+      "archive": "https://github.com/restic/restic/releases/download/v0.20.0/restic_0.20.0_windows_amd64.zip",
+      "archiveSha256": "bba9061c3dce081701ab353ec8cb73a78be73b71a538aad560f2d1067602b7fe",
       "binary": "assets/restic.exe",
-      "binarySha256": "b0dd1fd21eea5d8fe1325f55f7118213c21f36de8a261e04c0624a5ab9fd7830",
+      "binarySha256": "2683eb2b061f11568b9132ac0242f183ba4b3a0ed7630f1186a57e889c82a0e2",
       "license": "BSD-2-Clause",
       "licensePath": "assets/licenses/restic-LICENSE.txt",
-      "licenseUrl": "https://github.com/restic/restic/blob/v0.19.1/LICENSE",
+      "licenseUrl": "https://github.com/restic/restic/blob/v0.20.0/LICENSE",
       "artifacts": {
-        "windows_amd64": {"target":"windows_amd64","archive":"https://github.com/restic/restic/releases/download/v0.19.1/restic_0.19.1_windows_amd64.zip","archiveSha256":"da948ad707ed690426473aaba2046cd61f8f90f6f0e7dab6be0d5796531de67d","binary":"assets/restic.exe","binarySha256":"b0dd1fd21eea5d8fe1325f55f7118213c21f36de8a261e04c0624a5ab9fd7830","upstreamChecksum":"da948ad707ed690426473aaba2046cd61f8f90f6f0e7dab6be0d5796531de67d"},
-        "linux_amd64": {"target":"linux_amd64","archive":"https://github.com/restic/restic/releases/download/v0.19.1/restic_0.19.1_linux_amd64.bz2","archiveSha256":"f415415624dcc452f2a02b8c33641791a8c6d6d3b65bbb3543fcf9a25151585c","binary":"assets/linux_amd64/restic","binarySha256":"20d4142678d0d95ec11a4759def1b73fd9190abc9ca19e4b62d067c0b387e639","upstreamChecksum":"f415415624dcc452f2a02b8c33641791a8c6d6d3b65bbb3543fcf9a25151585c","signatureUrl":"https://github.com/restic/restic/releases/download/v0.19.1/SHA256SUMS.asc"},
-        "linux_arm64": {"target":"linux_arm64","archive":"https://github.com/restic/restic/releases/download/v0.19.1/restic_0.19.1_linux_arm64.bz2","archiveSha256":"a5f64aaab53d51e311fa3829124c5b703f2d14cf187d8640b6be3b2b49376465","binary":"assets/linux_arm64/restic","binarySha256":"2fb45ac6f9071b6f20eb883953a188f9e7c7cb6bbe43c67a2e47ada4e85ee7f0","upstreamChecksum":"a5f64aaab53d51e311fa3829124c5b703f2d14cf187d8640b6be3b2b49376465","signatureUrl":"https://github.com/restic/restic/releases/download/v0.19.1/SHA256SUMS.asc"},
-        "darwin_amd64": {"target":"darwin_amd64","archive":"https://github.com/restic/restic/releases/download/v0.19.1/restic_0.19.1_darwin_amd64.bz2","archiveSha256":"c38d579622cf602f665234c5a8c315030b6cf70656028fe6dc29a786b60e5f35","binary":"assets/darwin_amd64/restic","binarySha256":"b2b553b402b9971b0c3f673d880397a421526f55a08f21fe5b82b5dd9e049a08","upstreamChecksum":"c38d579622cf602f665234c5a8c315030b6cf70656028fe6dc29a786b60e5f35","signatureUrl":"https://github.com/restic/restic/releases/download/v0.19.1/SHA256SUMS.asc"},
-        "darwin_arm64": {"target":"darwin_arm64","archive":"https://github.com/restic/restic/releases/download/v0.19.1/restic_0.19.1_darwin_arm64.bz2","archiveSha256":"7be0a144ccc377880f294204aa271d76e4b79554b42a751151d425ce6ebac143","binary":"assets/darwin_arm64/restic","binarySha256":"06582569ff2f10e1935a6f12187c76db02f0bae99e6e54098f2cdc374766d768","upstreamChecksum":"7be0a144ccc377880f294204aa271d76e4b79554b42a751151d425ce6ebac143","signatureUrl":"https://github.com/restic/restic/releases/download/v0.19.1/SHA256SUMS.asc"}
+        "windows_amd64": {"target":"windows_amd64","archive":"https://github.com/restic/restic/releases/download/v0.20.0/restic_0.20.0_windows_amd64.zip","archiveSha256":"bba9061c3dce081701ab353ec8cb73a78be73b71a538aad560f2d1067602b7fe","binary":"assets/restic.exe","binarySha256":"2683eb2b061f11568b9132ac0242f183ba4b3a0ed7630f1186a57e889c82a0e2","upstreamChecksum":"bba9061c3dce081701ab353ec8cb73a78be73b71a538aad560f2d1067602b7fe"},
+        "linux_amd64": {"target":"linux_amd64","archive":"https://github.com/restic/restic/releases/download/v0.20.0/restic_0.20.0_linux_amd64.bz2","archiveSha256":"0ccd9fa7885074a24603b051e01bf9bd8b5e45d6a1791e9d9887e9e9372107f7","binary":"assets/linux_amd64/restic","binarySha256":"c109579d3a1a4d26094bef5400ac5645fceb1043414c05f51b8fb48272001c72","upstreamChecksum":"0ccd9fa7885074a24603b051e01bf9bd8b5e45d6a1791e9d9887e9e9372107f7","signatureUrl":"https://github.com/restic/restic/releases/download/v0.20.0/SHA256SUMS.asc"},
+        "linux_arm64": {"target":"linux_arm64","archive":"https://github.com/restic/restic/releases/download/v0.20.0/restic_0.20.0_linux_arm64.bz2","archiveSha256":"1188daded239bccb5952a01d2ad33e77a0d3dc34f9d9fc1e7fdda618d44938ef","binary":"assets/linux_arm64/restic","binarySha256":"763416877dfa22cd26ac032b9cf45ea3f3363c6dad1070fa97044e4b7cf90e7b","upstreamChecksum":"1188daded239bccb5952a01d2ad33e77a0d3dc34f9d9fc1e7fdda618d44938ef","signatureUrl":"https://github.com/restic/restic/releases/download/v0.20.0/SHA256SUMS.asc"},
+        "darwin_amd64": {"target":"darwin_amd64","archive":"https://github.com/restic/restic/releases/download/v0.20.0/restic_0.20.0_darwin_amd64.bz2","archiveSha256":"21f0070ef2bc6f3da2e33c070628e3e026e5237ba5fcddb1f9e0e8cabdd809d5","binary":"assets/darwin_amd64/restic","binarySha256":"cfa2b8cba3f554fcb70c216fcd2fd39fe62dfbd3927f8daa1cea816f8e3202ed","upstreamChecksum":"21f0070ef2bc6f3da2e33c070628e3e026e5237ba5fcddb1f9e0e8cabdd809d5","signatureUrl":"https://github.com/restic/restic/releases/download/v0.20.0/SHA256SUMS.asc"},
+        "darwin_arm64": {"target":"darwin_arm64","archive":"https://github.com/restic/restic/releases/download/v0.20.0/restic_0.20.0_darwin_arm64.bz2","archiveSha256":"0962c515acd9fb6937a658e9d8505200f72a6a0c6a2d334c0290b8002377dfb7","binary":"assets/darwin_arm64/restic","binarySha256":"9263cc41641f056b32a09ac133974bed8359d3310d2f42f9e9e46b19760d80bf","upstreamChecksum":"0962c515acd9fb6937a658e9d8505200f72a6a0c6a2d334c0290b8002377dfb7","signatureUrl":"https://github.com/restic/restic/releases/download/v0.20.0/SHA256SUMS.asc"}
       }
     },
     {

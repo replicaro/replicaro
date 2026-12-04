@@ -2819,6 +2819,14 @@ function BandwidthLimitFields({
 				{field("upload", t("ui.pages.protect.upload.bandwidth.limit.mbps"), upload, uploadInput)}
 				{field("download", t("ui.pages.protect.download.bandwidth.limit.mbps"), download, downloadInput)}
 			</div>
+			{/* Keep this hint to the two sentences it has. Under the hood the limit is
+			    handed to the engine's own limiter (Restic's --limit-upload and
+			    --limit-download, Kopia's throttle settings), so a changed limit only
+			    reaches commands started after the save, the two engines may not land on
+			    the same speed for the same number, and our own small rclone calls
+			    (sidecar, profiles, Vault Size, password change) aren't limited at all.
+			    All true, but spelled out here it confused people more than it helped,
+			    so it was cut back on purpose. */}
 			<small id={helpId} className="hint">{t("ui.pages.protect.limits.how.fast.the.backup.engine.sends.and.receives.this.vault.data")}</small>
 			{(shown.upload || shown.download) && <small id={errorId} className="inline-error" role="alert">{t("ui.pages.protect.bandwidth.limit.too.small")}</small>}
 		</div>

@@ -107,11 +107,11 @@ func ChangeRepositoryPassword(ctx context.Context, engine Engine, repo models.Re
 		return PasswordChangeResult{Engine: repo.Engine, Output: output}, err
 	}
 	disposition := PasswordMutationUnknown
-	if repo.Engine == ResticID && TestedVersion(ResticID) == "0.19.1" &&
+	if repo.Engine == ResticID && TestedVersion(ResticID) == "0.20.0" &&
 		status == RequestedOperationFailed && started {
 		var exit *exec.ExitError
 		if errors.As(nativeErr, &exit) && exit.ExitCode() == 11 {
-			// Pinned Restic 0.19.1 defines exit 11 for key passwd as a lock
+			// Pinned Restic 0.20.0 defines exit 11 for key passwd as a lock
 			// rejection before its key mutation. Keep the native failure intact;
 			// the disposition below only tells recovery cleanup the key never changed.
 			disposition = PasswordMutationRejectedBeforeMutation
@@ -214,11 +214,11 @@ func ResticRcloneRepositoryFingerprint(ctx context.Context, repo models.Reposito
 func TestedVersion(id string) string {
 	switch id {
 	case ResticID:
-		return "0.19.1"
+		return "0.20.0"
 	case KopiaID:
 		return "0.23.1"
 	case RcloneComponentID:
-		return "1.75.1"
+		return "1.76.0"
 	default:
 		return ""
 	}
@@ -428,7 +428,7 @@ func ForgetKopiaCachedFormat(repo models.Repository) error {
 	return forgetKopiaCachedFormat(repo)
 }
 
-// Exit codes pinned Restic 0.19.1 documents for every repository command:
+// Exit codes pinned Restic 0.20.0 documents for every repository command:
 // 11 when it could not lock the repository, 12 when the password opens no
 // key.
 const (
