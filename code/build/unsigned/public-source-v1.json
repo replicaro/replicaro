@@ -102,6 +102,10 @@
       "mode": "100644"
     },
     {
+      "path": "code/backend/api/snapshot_compare.go",
+      "mode": "100644"
+    },
+    {
       "path": "code/backend/api/storage_admission.go",
       "mode": "100644"
     },
@@ -342,23 +346,23 @@
       "mode": "100644"
     },
     {
+      "path": "code/backend/database/metadata_cache_problems.go",
+      "mode": "100644"
+    },
+    {
+      "path": "code/backend/database/metadata_cache_reset.go",
+      "mode": "100644"
+    },
+    {
+      "path": "code/backend/database/metadata_compare.go",
+      "mode": "100644"
+    },
+    {
       "path": "code/backend/database/metadata_file_roots.go",
       "mode": "100644"
     },
     {
       "path": "code/backend/database/metadata_grouping.go",
-      "mode": "100644"
-    },
-    {
-      "path": "code/backend/database/metadata_rebuild.go",
-      "mode": "100644"
-    },
-    {
-      "path": "code/backend/database/metadata_replace_other.go",
-      "mode": "100644"
-    },
-    {
-      "path": "code/backend/database/metadata_replace_windows.go",
       "mode": "100644"
     },
     {
@@ -793,6 +797,10 @@
     },
     {
       "path": "code/backend/engines/restore_result.go",
+      "mode": "100644"
+    },
+    {
+      "path": "code/backend/engines/snapshot_compare.go",
       "mode": "100644"
     },
     {
@@ -1757,6 +1765,10 @@
       "mode": "100644"
     },
     {
+      "path": "code/frontend/src/components/CompareBackupsDialog.tsx",
+      "mode": "100644"
+    },
+    {
       "path": "code/frontend/src/components/DirectoryPicker.tsx",
       "mode": "100644"
     },
@@ -1785,6 +1797,10 @@
       "mode": "100644"
     },
     {
+      "path": "code/frontend/src/components/MetadataCacheNotice.tsx",
+      "mode": "100644"
+    },
+    {
       "path": "code/frontend/src/components/MetadataIndexNotice.tsx",
       "mode": "100644"
     },
@@ -1802,6 +1818,10 @@
     },
     {
       "path": "code/frontend/src/components/markerFileName.ts",
+      "mode": "100644"
+    },
+    {
+      "path": "code/frontend/src/components/metadataCacheProblem.ts",
       "mode": "100644"
     },
     {
@@ -1882,6 +1902,10 @@
     },
     {
       "path": "code/frontend/src/restoreCapabilities.ts",
+      "mode": "100644"
+    },
+    {
+      "path": "code/frontend/src/restoreNames.ts",
       "mode": "100644"
     },
     {

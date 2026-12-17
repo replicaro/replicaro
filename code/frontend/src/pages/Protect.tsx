@@ -23,6 +23,7 @@ import {
 	newestVaultOperations,
 	onTrackedOperationFinished,
 	operationFailureReason,
+	passwordChangeStoppedByRecoveryProfile,
 	removalStoppedByRecoveryProfile,
 	VAULT_PASSWORD_CHANGE_KIND,
 	VAULT_REMOVAL_KIND,
@@ -56,6 +57,7 @@ import {
 	    deleteJob,
     deleteRepository,
     getIntegrations,
+    getPlatform,
     getEngines,
     getSettings,
     getJobStatus,
@@ -491,7 +493,9 @@ const followVaultPasswordChange = (repositoryId: string, repositoryName: string,
 		finishedVaultOperations.add(operation.id);
 		const owns = () => vaultMutationSnapshot[repositoryId]?.operationId === operation.id;
 		if (!owns()) return;
-		const message = await operationFailureReason(operation);
+		// The operation's own text is English; this refusal has a translation.
+		const message = passwordChangeStoppedByRecoveryProfile(operation)
+			? t("ui.protect.passwordChangeProfileUnreadable") : await operationFailureReason(operation);
 		let phase: VaultPasswordChangeResult | undefined;
 		try {
 			phase = await getVaultPasswordChangeStatus(repositoryId);
@@ -961,6 +965,10 @@ const coldStorageProviderGuidance = () => [
     t("ui.protect.coldGuidance2"),
     t("ui.protect.coldGuidance3"),
 ];
+// Goes with every message about a recovery profile that can't be opened, so
+// nobody takes it for lost backups. Cold storage vaults leave out the advice to
+// run an integrity check, which would have to read archived data back.
+const backedUpDataSafeText = (coldStorage: boolean) => coldStorage ? t("ui.protect.backedUpDataSafe") : t("ui.protect.backedUpDataSafeCheck");
 const coldStorageArchiveClassHelp = () => t("ui.protect.help.coldStorageArchiveClassHelp", { glacier: "GLACIER", deepArchive: "DEEP_ARCHIVE" });
 const vaultPasswordHelp = () => t("ui.protect.help.vaultPasswordHelp");
 
@@ -1277,6 +1285,7 @@ interface JobForm {
 	// saved only when it is on.
 	skipCustomMarker: boolean;
 	skipMarkerFileName: string;
+	skipCloudOnlyFiles: boolean;
     tag: string;
     engineOptions: Record<string, string>;
     enabled: boolean;
@@ -1362,6 +1371,7 @@ const emptyJob: JobForm = {
 	skipCacheDirFolders: false,
 	skipCustomMarker: false,
 	skipMarkerFileName: "",
+	skipCloudOnlyFiles: false,
     tag: "",
     engineOptions: {},
     enabled: true,
@@ -1407,6 +1417,7 @@ function jobToForm(job: BackupJob): JobForm {
 		skipCacheDirFolders: job.skipCacheDirFolders ?? false,
 		skipCustomMarker: Boolean(job.skipMarkerFileName),
 		skipMarkerFileName: job.skipMarkerFileName ?? "",
+		skipCloudOnlyFiles: job.skipCloudOnlyFiles ?? false,
         tag: job.tag ?? "",
         engineOptions: Object.fromEntries(Object.entries(job.engineSettings ?? {}).map(([id, value]) => [id, (value.additionalOptions ?? []).join("\n")])),
         enabled: job.enabled,
@@ -1501,6 +1512,7 @@ function jobInputFromStored(job: BackupJob): JobInput {
 		skipNoBackupFolders: job.skipNoBackupFolders ?? false,
 		skipCacheDirFolders: job.skipCacheDirFolders ?? false,
 		skipMarkerFileName: job.skipMarkerFileName ?? "",
+		skipCloudOnlyFiles: job.skipCloudOnlyFiles ?? false,
 		tag: job.tag,
 		beforeScriptPath: job.beforeScriptPath,
 		beforeScriptMustSucceed: job.beforeScriptMustSucceed,
@@ -1516,6 +1528,12 @@ function jobInputFromStored(job: BackupJob): JobInput {
 // so the next attempt starts from the current settings.
 function jobDefinitionChanged(error: unknown) {
 	return error instanceof APIError && error.code === "job_definition_changed";
+}
+
+// A job save or enable refused because the job's source folder is itself a link
+// its engines can't back up; the message says which kind and what to choose.
+function linkedSourceRefused(error: unknown) {
+	return error instanceof APIError && (error.code === "restic_linked_source" || error.code === "junction_source");
 }
 
 function sameStringSet(left: string[], right: string[]) {
@@ -3075,7 +3093,12 @@ export default function Protect() {
     const [vaultSort, setVaultSort] = useState<VaultSort>(() => readStoredOption(VAULT_SORT_STORAGE_KEY, VAULT_SORT_OPTIONS.map((option) => option.value), "newest"));
 
     const [jobModal, setJobModal] = useState<BackupJob | "new" | null>(null);
-	const [jobCopyDraft, setJobCopyDraft] = useState(false);
+	// The job a new job is being copied from, as it was saved.
+	const [jobCopyDraft, setJobCopyDraft] = useState<BackupJob | null>(null);
+	// The operating system Replicaro runs on ("windows", "darwin", "linux"), as
+	// the server reports it: the browser can be on another computer, and a
+	// container is Linux whatever the host is. Empty until the answer arrives.
+	const [serverOS, setServerOS] = useState("");
 	const [jobForm, setJobForm] = useState<JobForm>({ ...emptyJob });
 	const [jobAdditionalSources, setJobAdditionalSources] = useState<string[]>([]);
 	// The sources the open new-job form would create jobs for: one for a copy,
@@ -3092,7 +3115,14 @@ export default function Protect() {
 	const [jobSaveAttempted, setJobSaveAttempted] = useState(false);
     const [jobSaving, setJobSaving] = useState(false);
     const [jobDelete, setJobDelete] = useState<BackupJob | null>(null);
-	const [sourceUpdateJob, setSourceUpdateJob] = useState<BackupJob | null>(null);
+	const [sourceUpdate, setSourceUpdate] = useState<{ job: BackupJob; reason?: string } | null>(null);
+	// False once the user has left this page. Requests sent from it can still
+	// answer after that.
+	const pageShown = useRef(true);
+	useEffect(() => {
+		pageShown.current = true;
+		return () => { pageShown.current = false; };
+	}, []);
 	const [jobToggleBusy, setJobToggleBusy] = useState("");
 	const [selectedJobIDs, setSelectedJobIDs] = useState<string[]>([]);
 	const [bulkEditOpen, setBulkEditOpen] = useState(false);
@@ -3146,6 +3176,7 @@ export default function Protect() {
 	// replaceChangedVaultAttachment).
 	const [connectReconnectVault, setConnectReconnectVault] = useState<Repository | null>(null);
 	const [connectAttachmentChanged, setConnectAttachmentChanged] = useState<Repository | null>(null);
+	const [connectProfileCorrupt, setConnectProfileCorrupt] = useState(false);
 	const [connectReplacingVault, setConnectReplacingVault] = useState(false);
 	const [vaultProgress, setVaultProgress] = useState<VaultProgressRecord[]>([]);
 	// A small bounded buffer of stage records lets users see real progress. It
@@ -3322,6 +3353,7 @@ export default function Protect() {
 		setConnectReviewedLocation("");
 		setConnectReviewedRcloneAddress("");
 		setConnectAttachmentChanged(null);
+		setConnectProfileCorrupt(false);
 	}, []);
 
 	useEffect(() => () => {
@@ -3548,6 +3580,9 @@ export default function Protect() {
 				setConnectFormState(emptyVault(catalog.integrations.find((item) => item.id === "fs"), settings.defaultEngine));
             })
             .catch((error: Error) => toast("error", error.message));
+		// Only the job form's cloud-only box needs this. Without an answer the box
+		// stays greyed out and a saved choice is kept, so a failure isn't shown.
+		getPlatform().then((platform) => setServerOS(platform.os)).catch(() => undefined);
 	}, [load, toast]);
 
 	// Wait for both lists before following #vaults or #jobs. The vault list
@@ -3559,11 +3594,10 @@ export default function Protect() {
 	// The top bar is sticky and stays over the page, so a plain scrollIntoView
 	// would put the section's heading and add button underneath it. The section
 	// gets a scroll-margin-top of the bar's height plus some room right before
-	// the scroll. The height is measured here rather than fixed in the CSS
-	// because the bar is 64 px tall on wide windows but wraps onto more lines
-	// on narrow ones (about 143 px at 400 px wide), so a fixed margin would
-	// still hide the heading there. Without a bar the scroll behaves as a plain
-	// scrollIntoView.
+	// the scroll. The bar is 64 px tall at every window width: when its links
+	// don't fit they fold into a menu button. The height is still measured here
+	// rather than repeated as a number, so that index.css stays the only place
+	// that sets it. Without a bar the scroll behaves as a plain scrollIntoView.
 	const listsLoaded = repos !== null && jobs !== null;
 	useEffect(() => {
 		if (!listsLoaded) return;
@@ -3799,6 +3833,17 @@ export default function Protect() {
 	// removed. Folder steps and folder jobs use the form's values as they are.
 	const jobFormSingleFile = editedJob ? isSingleFileJob(editedJob) : jobStepSources.some(jobSourceKinds.isFile);
 	const jobFormFilters = jobFormSingleFile ? { ...jobForm, ...singleFileSourceFilters } : jobForm;
+	// Restic's flag for leaving out cloud-only files exists only in its Windows
+	// and macOS builds, Kopia has none, and Restic applies it only inside a
+	// folder. Elsewhere the box is greyed out and shown unticked, but the saved
+	// choice isn't changed by that (a job recovered on Linux keeps it for a
+	// Windows computer, and it comes back once a Restic vault is selected
+	// again). A single-file source saves it off, like the settings above. So do
+	// a new job and an edited or copied job whose saved choice is off: they have
+	// no saved choice to keep, only a tick made before the box was greyed out,
+	// which the form no longer shows.
+	const jobFormCloudOnlyUsable = (serverOS === "windows" || serverOS === "darwin") && !jobFormSingleFile &&
+		(selectedEngines.length === 0 || selectedEngines.includes("restic"));
 	// Bulk edit can't change exclude patterns while the selection includes a
 	// single-file job: the edit sends one value to every selected job.
 	const bulkIncludesSingleFile = selectedJobs.some(isSingleFileJob);
@@ -3871,7 +3916,7 @@ export default function Protect() {
 		jobSubmissionOwner.current = null;
 		setJobSaving(false);
 		setClosePrompt(null);
-		setJobCopyDraft(false);
+		setJobCopyDraft(null);
 		setJobAdditionalSources([]);
 		jobSourceKinds.reset();
 	        setJobAdvanced(false);
@@ -3901,7 +3946,7 @@ export default function Protect() {
 			engineOptions: { ...initial.engineOptions },
 		});
 		setJobInitialForm(null);
-		setJobCopyDraft(true);
+		setJobCopyDraft(job);
 		setJobModal("new");
 	};
 
@@ -3911,7 +3956,7 @@ export default function Protect() {
 		jobModalSession.current++;
 		jobSubmissionOwner.current = null;
 		setJobSaving(false);
-		setJobCopyDraft(false);
+		setJobCopyDraft(null);
 		setJobAdditionalSources([]);
 		setJobModal(null);
 		return true;
@@ -3953,8 +3998,8 @@ export default function Protect() {
 			return null;
 		}
 		// Every job of a step is created from one shared payload, and a file
-		// job can't take the exclude and marker settings a folder job may
-		// have, so a step is all files or all folders. A source without an
+		// job can't take the exclude, marker and cloud-only settings a folder
+		// job may have, so a step is all files or all folders. A source without an
 		// answer yet counts as a folder here; the backend checks each
 		// job on save.
 		if (!editedJob && jobFormSingleFile && !sourceDrafts.every((draft) => jobSourceKinds.isFile(draft.source))) {
@@ -3997,6 +4042,18 @@ export default function Protect() {
 		};
 	};
 
+	// Turning a job on and adding a vault to it are refused when the job reads a
+	// link, but neither the card nor the Edit form can change the source, and the
+	// card offers Update job source only after a failed run. So the refusal opens
+	// that dialog, with its reason in it. The dialog can't change the source of an
+	// imported job that was never bound here; there the caller shows the plain
+	// message. Returns whether the dialog opened.
+	const openSourceUpdateAfterRefusal = (job: BackupJob, error: unknown) => {
+		if (!linkedSourceRefused(error) || job.sourceBindingState === "unbound_imported") return false;
+		setSourceUpdate({ job, reason: (error as Error).message });
+		return true;
+	};
+
 	    const saveJob = async () => {
 		if (jobSubmissionOwner.current?.session === jobModalSession.current) return;
 		const existingJob = jobModal && jobModal !== "new" ? jobModal : null;
@@ -4023,6 +4080,7 @@ export default function Protect() {
 			skipNoBackupFolders: jobFormFilters.skipNoBackupFolders,
 			skipCacheDirFolders: jobFormFilters.skipCacheDirFolders,
 			skipMarkerFileName: jobFormFilters.skipCustomMarker ? jobFormFilters.skipMarkerFileName : "",
+			skipCloudOnlyFiles: jobFormFilters.skipCloudOnlyFiles && ((editedJob ?? jobCopyDraft)?.skipCloudOnlyFiles || jobFormCloudOnlyUsable),
             tag: jobForm.tag.trim(),
 			beforeScriptPath: jobForm.beforeScriptPath,
 			beforeScriptMustSucceed: jobForm.beforeScriptMustSucceed,
@@ -4094,7 +4152,7 @@ export default function Protect() {
 				}
 			}
 		} catch (error) {
-			if (ownsSubmission()) {
+			if (ownsSubmission() && !(existingJob && openSourceUpdateAfterRefusal(existingJob, error))) {
 				toast("error", (error as Error).message);
 				if (existingJobId && jobDefinitionChanged(error)) {
 					setJobModal(null);
@@ -4270,9 +4328,9 @@ export default function Protect() {
 			payload.retentionMonthly = parsedRetention(bulkForm.retentionMonthly, true) as number | undefined;
 			payload.retentionYearly = parsedRetention(bulkForm.retentionYearly, true) as number | undefined;
 		}
-		// Every job keeps its own stored exclude and marker settings unless the
-		// exclude change applies, which it never does while a single-file job
-		// is selected.
+		// Every job keeps its own stored exclude, marker and cloud-only settings.
+		// Only the excludes can be changed here, and never while a single-file
+		// job is selected.
 		if (bulkChangesExcludes) payload.excludes = bulkForm.excludes;
 		if (bulkForm.changeTag) payload.tag = bulkForm.tag.trim();
 		if (bulkForm.changeScripts) {
@@ -4550,7 +4608,15 @@ export default function Protect() {
 			if (result?.warning) toast("info", result.warning);
             load();
         } catch (error) {
-            toast("error", (error as Error).message);
+			// The backend looks at the source first, so a refusal can come up to
+			// ten seconds after the click. By then the user may be working in another
+			// dialog or form. Opening this one on top would interrupt that, so the
+			// message is shown as a toast instead, like other refusals. Every dialog
+			// counts, including the top bar's own ones, so the document is asked
+			// rather than this page's state. The toast is also all that is left when
+			// the user has gone to another page.
+			const dialogCanOpen = pageShown.current && document.querySelector("[role='dialog']") === null;
+			if (!dialogCanOpen || !openSourceUpdateAfterRefusal(job, error)) toast("error", (error as Error).message);
 		} finally {
 			setJobToggleBusy("");
         }
@@ -4768,7 +4834,7 @@ export default function Protect() {
         }
     };
 
-	const checkExistingVault = async (selectedProfileUUID = "", chooseJoin = false, formOverride?: VaultForm) => {
+	const checkExistingVault = async (selectedProfileUUID = "", chooseJoin = false, formOverride?: VaultForm, reconnectVault: Repository | null = connectReconnectVault) => {
 		if (connectSaving) return false;
 		// Canceling a selected prepared intent unlocks its destination. Submit
 		// that same editable snapshot, not the prior render's pending URL.
@@ -4806,6 +4872,7 @@ export default function Protect() {
 			options,
 			...(connectRcloneAuth?.sessionId ? { rcloneAuthSessionId: connectRcloneAuth.sessionId } : {}),
 			...(selectedProfileUUID ? { profile_uuid: selectedProfileUUID } : {}),
+			...(reconnectVault ? { reconnectRepositoryId: reconnectVault.id } : {}),
 		};
 		const refiningProfile = Boolean(connectPreview && (selectedProfileUUID || chooseJoin));
 		const baseFields = {
@@ -4984,6 +5051,13 @@ export default function Protect() {
 				setConnectAttachmentChanged(connectReconnectVault);
 				return false;
 			}
+			if (!refiningProfile && error instanceof APIError && error.code === "recovery_profile_corrupt") {
+				// The two paragraphs say what to do next, so they stay in the form
+				// instead of a toast. As above, a cloud sign-in goes back to the form.
+				setConnectRcloneAuthorizationAction(null);
+				setConnectProfileCorrupt(true);
+				return false;
+			}
 			toast("error", error instanceof APIError && error.code === "kopia_rclone_provider_unsupported"
 				? submittedForm.connector === RCLONE_REMOTE_CONNECTOR ? t("ui.protect.kopiaRcloneRemoteUnsupported")
 					: t("ui.protect.kopiaRcloneProviderUnsupported", { provider: knownMessage(`ui.integration.${submittedForm.connector}.label`, connectIntegration?.label ?? submittedForm.connector) })
@@ -5038,7 +5112,8 @@ export default function Protect() {
 			}
 			setConnectReconnectVault(null);
 			setConnectReplacingVault(false);
-			await checkExistingVault();
+			// The vault is no longer saved here, so this is an ordinary Connect.
+			await checkExistingVault("", false, undefined, null);
 		} catch (error) {
 			if (vaultRemovalSnapshot[vault.id]?.phase === "removing" && !vaultRemovalSnapshot[vault.id]?.operationId) {
 				publishVaultRemoval(vault.id, undefined);
@@ -5141,6 +5216,7 @@ export default function Protect() {
 			toast("error", t("ui.protect.reviewExistingVaultUpdate"));
 			return;
 		}
+		const createsRecoveryProfile = preview.recovery?.action === "create";
 		const uploadLimitBytesPerSecond = bandwidthLimitBytes(connectForm.uploadLimit);
 		const downloadLimitBytesPerSecond = bandwidthLimitBytes(connectForm.downloadLimit);
 		if (uploadLimitBytesPerSecond === null || downloadLimitBytesPerSecond === null) {
@@ -5161,13 +5237,19 @@ export default function Protect() {
 			if (storageClass) reviewedOptions.storage_class = storageClass;
 			else delete reviewedOptions.storage_class;
 		}
-		const maintenanceScheduleForSubmission = connectPreview?.mode === "profile" && !selectedConnectProfile?.vaultOwner &&
-			connectOwnerAction !== "takeover"
-			? preview.rootMaintenanceSchedule ?? connectPreviewBaseFields.current?.maintenanceSchedule ?? connectForm.maintenanceSchedule
+		// The vault's own care schedules are sent unless this computer may change
+		// them. With a new recovery profile there is no profile to read ownership
+		// from, so the saved vault says it, as it does for the form's fields. The
+		// values sent then always match the reviewed ones.
+		const keepsVaultSchedules = createsRecoveryProfile
+			? !preview.existingVault?.isVaultOwner
+			: preview.mode === "profile" && !selectedConnectProfile?.vaultOwner && connectOwnerAction !== "takeover";
+		const reviewedBaseFields = createsRecoveryProfile ? null : connectPreviewBaseFields.current;
+		const maintenanceScheduleForSubmission = keepsVaultSchedules
+			? preview.rootMaintenanceSchedule ?? reviewedBaseFields?.maintenanceSchedule ?? connectForm.maintenanceSchedule
 			: connectForm.maintenanceSchedule;
-		const checkScheduleForSubmission = connectPreview?.mode === "profile" && !selectedConnectProfile?.vaultOwner &&
-			connectOwnerAction !== "takeover"
-			? preview.rootIntegritySchedule ?? connectPreviewBaseFields.current?.checkSchedule ?? connectForm.checkSchedule
+		const checkScheduleForSubmission = keepsVaultSchedules
+			? preview.rootIntegritySchedule ?? reviewedBaseFields?.checkSchedule ?? connectForm.checkSchedule
 			: connectForm.checkSchedule;
 		const payload = { ...storage,
 			reviewedVaultUUID: preview.vaultUUID,
@@ -5176,6 +5258,11 @@ export default function Protect() {
 			profile_uuid: connectProfileUUID || undefined,
 			profileAction: connectProfileAction,
 			ownerAction: connectOwnerAction,
+			// What the user just confirmed. The server compares it with its own
+			// fresh look at the recovery profile and answers vault_review_changed
+			// when they differ, so a recovery profile that became readable in the
+			// meantime is never replaced.
+			recoveryAction: preview.recovery?.action,
 			updateExistingVault: Boolean(preview.existingVault),
 			updateExistingVaultReview: preview.existingVault ? {
 				vaultUUID: preview.existingVault.id,
@@ -5231,6 +5318,14 @@ export default function Protect() {
 				}
 				if (error instanceof APIError && error.code === "vault_review_changed") invalidateConnectPreview(true);
 				toast("error", lifecycle.message);
+				// The failed attempt may have left its saved connection behind, and
+				// while that holds a saved vault the server refuses every other
+				// Connect for the vault. Leave the review then: the form is where the
+				// saved connection can be continued.
+				void refreshConnectionIntents().then((intents) => {
+					if (preview.existingVault && ownsSubmission() && intents.some((intent) =>
+						connectionIntentMatchesDestination(intent, connectForm, enteredConnectLocation))) invalidateConnectPreview(true);
+				});
 			}
 		} finally {
 			if (ownsSubmission()) setConnectSaving(false);
@@ -5710,7 +5805,16 @@ export default function Protect() {
 		runVaultRemoval(repository, discardRecoveryProfile, toast);
 	};
 
-	const refreshConnectionIntents = () => void getRepositoryConnectionIntents().then(setConnectionIntents).catch((error: Error) => toast("error", error.message));
+	const refreshConnectionIntents = async () => {
+		try {
+			const intents = await getRepositoryConnectionIntents();
+			setConnectionIntents(intents);
+			return intents;
+		} catch (error) {
+			toast("error", (error as Error).message);
+			return [];
+		}
+	};
 	const refreshCreationIntents = async () => {
 		const generation = ++refreshGenerations.current.creations;
 		try {
@@ -6100,7 +6204,7 @@ export default function Protect() {
                                 </div>
                                 <div className="flow-glyph">
                                     <span className={status === t("ui.jobStatus.completedLockedFilesSkipped") ? "flow-status flow-status-wrap" : "flow-status"}>{status === t("ui.jobStatus.partiallyProtected") ? renderMessage("ui.jobStatus.partiallyProtectedBreak", { break: <br /> }) : status}</span>
-									{offerSourceUpdate && <button type="button" className="btn sm flow-status-action" onClick={() => setSourceUpdateJob(job)}>{t("ui.protect.updateJobSource")}</button>}
+									{offerSourceUpdate && <button type="button" className="btn sm flow-status-action" onClick={() => setSourceUpdate({ job })}>{t("ui.protect.updateJobSource")}</button>}
                                     <svg className="flow-arrow-horizontal" viewBox="0 0 120 10" aria-hidden="true">
                                         <line x1="0" y1="5" x2="112" y2="5" />
                                         <path d="M112 1.5L119 5l-7 3.5z" />
@@ -6233,7 +6337,9 @@ export default function Protect() {
 									{pendingProfile?.lastError && (
 									<span className="recovery-warning profile-sync-warning">{t("ui.protect.profileUpdatePending", { error: pendingProfile.lastError })} {pendingProfile.nextAttemptAt ? t("ui.protect.retryAfter", { time: timeAgo(pendingProfile.nextAttemptAt) }) : ""} <button className="btn sm" disabled={cardBlocked} onClick={() => void retryProfile(repo.id)}>{t("ui.pages.protect.retry.now")}</button></span>
 									)}
-									{reconnectRequired && <span className="recovery-warning">{t("notifications.message.vaultReconnectRequired", { vaultName: repo.name })}</span>}
+									{reconnectRequired && (repo.reconnectReason === "recovery_profile"
+										? <div className="recovery-warning recovery-fallback-message"><p>{t("ui.protect.recoveryProfileUnreadable")}</p><p>{backedUpDataSafeText(repo.coldStorage)}</p></div>
+										: <span className="recovery-warning">{t("notifications.message.vaultReconnectRequired", { vaultName: repo.name })}</span>)}
                                 </div>
 								<div className={`vault-stat vault-size-stat${statsActive ? " is-refreshing" : ""}`} inert={cardBlocked || undefined}>
 									<div className="vault-size-summary">{sizePresentation ? <Tooltip content={sizePresentation.tooltip}><span className="vault-size-value" aria-label={sizePresentation.display}><strong><bdi dir="ltr">{sizePresentation.display}</bdi></strong></span></Tooltip> : <strong>{t("ui.pages.protect.not.measured.yet")}</strong>}<span>{t("ui.pages.protect.vault.size")}</span></div>
@@ -6348,7 +6454,7 @@ export default function Protect() {
 								    permits source updates before local binding, but exposing that here would
 								    let users point the same job ID at different data and alter native retention
 								    scope. Backend mutability does not imply an editable source field. */}
-								<label className="field"><span>{t("ui.pages.protect.source.data")}</span><DirectoryField ariaLabel={t("ui.pages.protect.source.data")} value={jobModal !== "new" && jobModal ? jobCurrentSource(jobModal) : jobForm.source} readOnly={jobModal !== "new"} autoFocus={jobCopyDraft} pick={jobModal === "new" ? "fileOrFolder" : "folder"} onPicked={jobSourceKinds.record} onChange={(source) => setJobForm({ ...jobForm, source })} /><small>{jobModal === "new" ? t("ui.pages.protect.must.be.a.local.folder.mounted.share.mapped.drive.or.network.path.exte") : t("ui.protect.editSourceImmutableHelp")}</small></label>
+								<label className="field"><span>{t("ui.pages.protect.source.data")}</span><DirectoryField ariaLabel={t("ui.pages.protect.source.data")} value={jobModal !== "new" && jobModal ? jobCurrentSource(jobModal) : jobForm.source} readOnly={jobModal !== "new"} autoFocus={Boolean(jobCopyDraft)} pick={jobModal === "new" ? "fileOrFolder" : "folder"} onPicked={jobSourceKinds.record} onChange={(source) => setJobForm({ ...jobForm, source })} /><small>{jobModal === "new" ? t("ui.pages.protect.must.be.a.local.folder.mounted.share.mapped.drive.or.network.path.exte") : t("ui.protect.editSourceImmutableHelp")}</small></label>
 							</>}
                         <div className="field"><span>{t("ui.pages.protect.destination.vaults")}</span><DestinationVaultPicker repositories={repos ?? []} selectedIds={jobForm.repositoryIds} onChange={(repositoryIds) => setJobForm({ ...jobForm, repositoryIds })} /><small>{t("ui.pages.protect.select.one.or.more.vaults.backups.for.all.vaults.are.managed.by.this.j")}</small></div>
                         <label className="field"><span>{t("ui.pages.protect.schedule")}</span><select aria-label={t("ui.pages.protect.schedule")} value={jobForm.schedule} onChange={(event) => setJobForm({ ...jobForm, schedule: event.target.value })}>{schedulePresets.map(([value, label]) => <option key={value} value={value}>{label()}</option>)}</select><small>{scheduleHelp(jobForm.schedule)}</small></label>
@@ -6368,6 +6474,16 @@ export default function Protect() {
 									<label className="field"><span>{t("ui.pages.protect.keep.n.latest.weekly.snapshots")}</span><input aria-label={t("ui.pages.protect.keep.n.latest.weekly.snapshots")} type="number" min={1} max={MAX_RETENTION_COUNT} value={jobForm.retentionWeekly} onWheel={preventNumberInputWheel} onChange={(event) => setJobForm({ ...jobForm, retentionWeekly: event.target.value })} /></label>
 									<label className="field"><span>{t("ui.pages.protect.keep.n.latest.monthly.snapshots")}</span><input aria-label={t("ui.pages.protect.keep.n.latest.monthly.snapshots")} type="number" min={1} max={MAX_RETENTION_COUNT} value={jobForm.retentionMonthly} onWheel={preventNumberInputWheel} onChange={(event) => setJobForm({ ...jobForm, retentionMonthly: event.target.value })} /></label>
 									<label className="field"><span>{t("ui.pages.protect.keep.n.latest.yearly.snapshots")}</span><input aria-label={t("ui.pages.protect.keep.n.latest.yearly.snapshots")} type="number" min={1} max={MAX_RETENTION_COUNT} value={jobForm.retentionYearly} onWheel={preventNumberInputWheel} onChange={(event) => setJobForm({ ...jobForm, retentionYearly: event.target.value })} /></label>
+								</div>
+								{/* Not part of the block below: that block's tooltip is about exclude
+								    rules, and here the second paragraph says why the box is greyed
+								    out. The first one is for a box that can be used, and both show
+								    when the job also has a Kopia vault, which still downloads
+								    these files. */}
+								<div className="advanced-setting">
+									<label className="check"><input type="checkbox" checked={jobFormCloudOnlyUsable && jobForm.skipCloudOnlyFiles} disabled={!jobFormCloudOnlyUsable} onChange={(event) => setJobForm({ ...jobForm, skipCloudOnlyFiles: event.target.checked })} />{t("ui.protect.cloudOnlyFiles.label")}</label>
+									{jobFormCloudOnlyUsable && <small>{t("ui.protect.cloudOnlyFiles.help")}</small>}
+									{(!jobFormCloudOnlyUsable || jobFormUsesKopia) && <small>{t("ui.protect.cloudOnlyFiles.unsupportedHelp")}</small>}
 								</div>
 								{jobFormSingleFile
 									? <FloatingTooltip className="single-file-settings" role="group" inModal content={t("ui.protect.singleFileFiltersUnavailable")} label={t("ui.protect.singleFileFiltersUnavailable")}>{jobFilterFields}</FloatingTooltip>
@@ -6474,12 +6590,24 @@ export default function Protect() {
 				</div>
 			</Modal>}
 
-				{sourceUpdateJob && <UpdateJobSourceDialog
-					job={sourceUpdateJob}
-					onClose={() => setSourceUpdateJob(null)}
+				{/* The key gives every job its own dialog. The dialog remembers the
+				    chosen folder and the warning about it, and "Continue" saves that
+				    folder without another check, so none of it may carry over to a
+				    different job. */}
+				{sourceUpdate && <UpdateJobSourceDialog
+					key={sourceUpdate.job.id}
+					job={sourceUpdate.job}
+					reason={sourceUpdate.reason}
+					onClose={() => setSourceUpdate(null)}
 					onError={(message) => toast("error", message)}
 					onSaved={(saved) => {
-						setSourceUpdateJob(null);
+						setSourceUpdate(null);
+						// The Edit form stays open underneath when its save led here, so
+						// the user can save the same edit again. Only the location it
+						// shows is taken over: its revision has to stay the one the edit
+						// was made from, or a change made elsewhere would be overwritten.
+						setJobModal((open) => open && open !== "new" && open.id === saved.id
+							? { ...open, resolvedSourcePath: saved.resolvedSourcePath } : open);
 						applySavedJob(saved);
 						load();
 					}}
@@ -6513,7 +6641,7 @@ export default function Protect() {
 			)}
 
 			{showVaultConnect && !connectRcloneAuthorizationAction && (
-				<Modal title={t("ui.pages.protect.connect.existing.vault")} wide onClose={() => { if (!connectSaving) { resetConnectWorkflow(); setShowVaultConnect(false); } }}>
+				<Modal title={connectPreview?.recovery?.action === "create" ? t("ui.protect.createRecoveryProfileTitle") : connectPreview?.recovery && connectPreview.existingVault ? t("ui.pages.protect.reconnect.vault") : t("ui.pages.protect.connect.existing.vault")} wide onClose={() => { if (!connectSaving) { resetConnectWorkflow(); setShowVaultConnect(false); } }}>
 					<fieldset className="modal-form modal-workflow-fields" disabled={connectSaving}>
 						{connectForm.connector === RCLONE_REMOTE_CONNECTOR && !connectForm.coldStorage && <RcloneRemoteWarning />}
 						{/* Discovery inputs are intentionally unmounted after a successful
@@ -6538,6 +6666,10 @@ export default function Protect() {
 							<p>{t("ui.pages.protect.removing.it.anyway.leaves.the.remote.recovery.profile.unchanged.the.va")}</p>
 							<div className="vault-removal-actions"><button className="btn primary" disabled={connectChecking || connectSaving || connectReplacingVault} onClick={() => void replaceChangedVaultAttachment()}>{connectReplacingVault && <span className="spinner" />}{t("ui.protect.removeAndReconnect")}</button></div>
 						</section>}
+						{connectProfileCorrupt && <section className="recovery-warning recovery-fallback-message" role="alert">
+							<p>{t("ui.protect.recoveryProfileCorrupt")}</p>
+							<p>{t("ui.protect.recoveryProfileCorruptImport")}</p>
+						</section>}
 						{connectForm.coldStorage && <div className="recovery-warning">{coldStorageProviderGuidance().map((paragraph) => <p key={paragraph}>{paragraph}</p>)}</div>}
 						{!connectUsesRcloneSignIn && connectOrderedOptions.some((option) => option.advanced) && <button className="btn advanced-toggle" onClick={() => setConnectAdvanced((value) => !value)}><Icon name="settings" size={14} />{connectAdvanced ? t("ui.pages.protect.hide.advanced.settings") : t("ui.pages.protect.advanced.settings")}</button>}
 						{!connectUsesRcloneSignIn && connectAdvanced && <div className="advanced-panel">{connectOrderedOptions.filter((option) => option.advanced && !connectionOptionIsCustom(connectForm.connector, option.key)).map((option) => <IntegrationField key={option.key} connector={connectForm.connector} option={option} value={connectForm.options[option.key] ?? ""} disabled={Boolean(retryConnectionIntentId && !option.credential && !option.secret)} warning={kopiaSFTPSlowWarning(connectKnownEngine, connectForm.connector, connectForm.options, option.key)} onChange={(value) => { if (!retryConnectionIntentId) invalidateConnectPreview(option.key === "storage_class" && connectDetectedEngine === "restic"); setConnectForm((current) => updateConnectorOption(current, option.key, value)); }} />)}</div>}
@@ -6546,9 +6678,22 @@ export default function Protect() {
 						</div>
 						</>}
 						{connectPreview && <>
+							{connectPreview.recovery?.action === "create" ? <>
+								<p className="recovery-warning connect-recovery-warning">{t("ui.protect.createRecoveryProfileWarning")}</p>
+								<p className="connect-recovery-note">{connectPreview.recovery.becomesVaultOwner ? t("ui.protect.createRecoveryProfileOwner") : t("ui.protect.createRecoveryProfilePasswordChange")}</p>
+								<p className="connect-recovery-note">{backedUpDataSafeText(connectPreview.coldStorage)}</p>
+							</> : connectPreview.recovery && <>
+								<p className="recovery-warning connect-recovery-warning">{t("ui.protect.repairRecoveryProfileWarning")}</p>
+								<p className="connect-recovery-note">{backedUpDataSafeText(connectPreview.coldStorage)}</p>
+							</>}
+							{connectPreview.recovery && connectPreview.existingVault && <div className="connect-recovery-vault">
+								<div>{t("ui.pages.findfile.vault")} <strong>{connectPreview.existingVault.name}</strong></div>
+								<div>{t("ui.pages.protect.location")} <strong className="mono"><bdi dir="ltr">{connectReviewedRcloneAddress || connectReviewedLocation}</bdi></strong></div>
+							</div>}
 							{connectPreview.existingVault ? <div className="recovery-warning recovery-fallback-message">
 									<p><strong>{t("ui.protect.registeredVaultFound", { vault: connectPreview.existingVault.name })}</strong></p>
-									<p>{t("ui.pages.protect.this.is.the.same.protected.vault.uuid.as.the.existing.registration.rep")}</p>
+									{/* With a new root there is no protected ID in the vault to compare with. */}
+									{!(connectPreview.recovery?.action === "create" && connectPreview.recovery.becomesVaultOwner) && <p>{t("ui.pages.protect.this.is.the.same.protected.vault.uuid.as.the.existing.registration.rep")}</p>}
 									<p>{t("ui.pages.protect.all.current.local.backup.jobs.job.uuids.sources.target.memberships.and")}</p>
 								</div> : connectPreview.mode === "fallback" ? <div className="recovery-warning recovery-fallback-message">
 									<p>{t("ui.protect.nativeVaultFoundImportHelp", { engine: connectPreview.engine[0].toUpperCase() + connectPreview.engine.slice(1) })}</p>
@@ -6561,7 +6706,6 @@ export default function Protect() {
 									{connectProfileUUID && <p>{t("ui.protect.importSelectedProfileHelp")}</p>}
 									{!connectProfileUUID && <p>{connectAccessReminder()}</p>}
 								</div>}
-							{connectPreview.profileDegraded && <p className="recovery-warning">{t("ui.pages.protect.the.canonical.recovery.profile.is.damaged.or.missing.a.verified.previo")}</p>}
 							{connectProfileSelectionVisible && <fieldset className="connection-decision field multi-computer-field" aria-busy={Boolean(connectPendingProfileChoice)}>
 								<legend>{t("ui.protect.profileChoiceLegend")}</legend>
 								<div className="radio-options">
@@ -6599,7 +6743,7 @@ export default function Protect() {
 							</fieldset>}
 						</>}
 					</fieldset>
-					{connectPreview && <div className={`modal-footer${connectForm.connector === RCLONE_REMOTE_CONNECTOR ? " rclone-remote-dialog-footer" : ""}`}><button className="btn" disabled={connectSaving} onClick={() => { if (!connectSaving) { resetConnectWorkflow(); setShowVaultConnect(false); } }}>{t("ui.pages.protect.cancel")}</button><button className="btn" disabled={connectSaving} onClick={resetConnectForNewAttempt}>{t("ui.pages.protect.check.another.vault")}</button><button className="btn primary" disabled={connectSaving || connectChecking || connectRcloneNameConflict || !validVaultName(connectForm.name) || !connectProfileReady || !connectOwnerReady || Boolean(connectPreview.existingVault && connectUpdateConfirmedDigest !== connectUpdateReviewDigest) || !validObjectLockSettings(connectForm.objectLock, connectForm.maintenanceSchedule, connectPreview.mode === "profile")} onClick={() => void saveExistingVault()}>{connectSaving && <span className="spinner" />}{connectPreview.existingVault ? t("ui.protect.updateExistingVault") : t("ui.protect.connectVault")}</button></div>}
+					{connectPreview && <div className={`modal-footer${connectForm.connector === RCLONE_REMOTE_CONNECTOR ? " rclone-remote-dialog-footer" : ""}${connectPreview.recovery ? " connect-recovery-footer" : ""}`}><button className="btn" disabled={connectSaving} onClick={() => { if (!connectSaving) { resetConnectWorkflow(); setShowVaultConnect(false); } }}>{t("ui.pages.protect.cancel")}</button><button className="btn" disabled={connectSaving} onClick={resetConnectForNewAttempt}>{t("ui.pages.protect.check.another.vault")}</button><button className="btn primary" disabled={connectSaving || connectChecking || connectRcloneNameConflict || !validVaultName(connectForm.name) || !connectProfileReady || !connectOwnerReady || Boolean(connectPreview.existingVault && connectUpdateConfirmedDigest !== connectUpdateReviewDigest) || !validObjectLockSettings(connectForm.objectLock, connectForm.maintenanceSchedule, connectPreview.mode === "profile")} onClick={() => void saveExistingVault()}>{connectSaving && <span className="spinner" />}{connectPreview.recovery?.action === "create" ? t("ui.protect.createAndReconnect") : connectPreview.recovery ? t("ui.protect.repairAndReconnect") : connectPreview.existingVault ? t("ui.protect.updateExistingVault") : t("ui.protect.connectVault")}</button></div>}
 					{connectSaving && <KeepWindowOpenNotice />}
 					{(connectChecking || connectSaving) && <VaultActivityLog records={vaultProgress} />}
 				</Modal>

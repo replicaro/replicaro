@@ -29,6 +29,9 @@ const VAULT_REMOVAL_PROFILE_STEP = "recovery_profile_publication";
 // (stopped before commit, so every operation on the vault is refused until the
 // change is retried).
 const VAULT_PASSWORD_BLOCKING_STEP = "vault_password_blocked";
+// A password change refused because a part of the vault's recovery profile
+// can't be opened records this step. Nothing was changed.
+const VAULT_PASSWORD_PROFILE_STEP = "vault_password_profile_unreadable";
 const SNAPSHOT_DELETION_KIND = "delete";
 // The backend carries the snapshot ID only in the deletion's title. The title
 // is fixed English (it is also what notifications and the dashboard show), so
@@ -93,6 +96,10 @@ export function removalStoppedByRecoveryProfile(operation: OperationEntry | unde
 
 export function passwordChangeLeftVaultBlocked(operation: OperationEntry | undefined) {
 	return operation?.kind === VAULT_PASSWORD_CHANGE_KIND && operation.status === "failed" && hasFailedStep(operation, VAULT_PASSWORD_BLOCKING_STEP);
+}
+
+export function passwordChangeStoppedByRecoveryProfile(operation: OperationEntry | undefined) {
+	return operation?.kind === VAULT_PASSWORD_CHANGE_KIND && operation.status === "failed" && hasFailedStep(operation, VAULT_PASSWORD_PROFILE_STEP);
 }
 
 // passwordChangeStillBlocksVault is passwordChangeLeftVaultBlocked for the

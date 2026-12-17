@@ -1,5 +1,7 @@
 import { t } from "../i18n";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import type { ReactNode } from "react";
+import { flushSync } from "react-dom";
 import { Link, NavLink, Outlet, useLocation } from "react-router-dom";
 
 import { getAppUpdateStatus, getEngineInfo, getJobs, openAppUpdateDownload, runJob, skipAppUpdateVersion } from "../services/api";
@@ -19,6 +21,128 @@ const navItems = [
 
 type RunDialog = "backup" | null;
 
+// Tells whether the header's links and buttons still fit on one row beside the
+// logo. When they don't, the layout shows them in a single menu button instead.
+//
+// This is measured rather than done with a media query because the width the
+// row needs depends on the language and the font: the French header needs about
+// 400 pixels more than the Chinese one, so any fixed width folds the header too
+// early in one language or lets the labels overlap in another.
+//
+// The folded row stays in the page, invisible but laid out exactly as before
+// (see .topbar-row.folded in index.css), and the menu button takes no room
+// from it. Keep it that way. It means the same boxes are measured whether the
+// header is folded or not, so folding can't change the answer and the header
+// can't flip back and forth at the threshold. It also means a font that
+// finishes loading, or new labels, are noticed while the header is folded.
+function useFoldedRow() {
+    const rowRef = useRef<HTMLDivElement>(null);
+    const [folded, setFolded] = useState(false);
+    useLayoutEffect(() => {
+        const row = rowRef.current;
+        if (!row) return;
+        const parts = Array.from(row.children);
+        // The parts don't shrink, so when there is too little room one of them
+        // sticks out of the row: on the right, or on the left in a
+        // right-to-left language. Half a pixel allows for rounding.
+        const measure = () => {
+            const room = row.getBoundingClientRect();
+            setFolded(parts.some((part) => {
+                const box = part.getBoundingClientRect();
+                return box.left < room.left - 0.5 || box.right > room.right + 0.5;
+            }));
+        };
+        measure();
+        // The links' part fills the space that is left over, so its size (or
+        // the row's) changes whenever the row starts or stops fitting. The
+        // observer runs before the browser paints; flushSync applies the
+        // result in that same frame instead of showing one with the labels
+        // overlapping.
+        const observer = new ResizeObserver(() => flushSync(measure));
+        [row, ...parts].forEach((element) => observer.observe(element));
+        return () => observer.disconnect();
+    }, []);
+    return { rowRef, folded };
+}
+
+// The button that stands in for the header's links and buttons when they don't
+// fit. It is a plain show/hide button with ordinary links after it in the tab
+// order, not an ARIA "menu", which would need its own arrow-key handling.
+function HeaderMenu({ healthy, children }: { healthy: boolean; children: ReactNode }) {
+    const panelId = useId();
+    const location = useLocation();
+    const rootRef = useRef<HTMLDivElement>(null);
+    const buttonRef = useRef<HTMLButtonElement>(null);
+    // The menu is open only for the page view it was opened on, so every
+    // navigation closes it, including Back and the ones that go through the
+    // System page's "Save changes?" dialog, which keeps the click from us.
+    const [openOn, setOpenOn] = useState<string | null>(null);
+    const open = openOn === location.key;
+
+    // After a navigation the page it was opened on is forgotten as well.
+    // Otherwise the menu would open by itself when Back or Forward returns to
+    // that page. The focused link may have gone with the menu: the "Save
+    // changes?" dialog gives focus back to it just before the page changes.
+    // Then focus goes to the button, unless something else already has it.
+    useEffect(() => {
+        if (openOn === null || open) return;
+        // One extra render per navigation with the menu open; the panel is
+        // already gone in the first one.
+        // eslint-disable-next-line react-hooks/set-state-in-effect
+        setOpenOn(null);
+        if (document.activeElement === document.body) buttonRef.current?.focus();
+    }, [openOn, open]);
+
+    // Focus goes to the button before the panel disappears. Besides keeping
+    // the keyboard position, it gives the "Run backups now" dialog something
+    // that still exists to return focus to.
+    const closeToButton = () => {
+        setOpenOn(null);
+        buttonRef.current?.focus();
+    };
+
+    useEffect(() => {
+        if (!open) return;
+        // A press in a dialog is not a press outside the menu: when the dialog
+        // closes, it returns focus to the link it was opened from, so that link
+        // has to stay. A press on the backdrop around the dialog does count as
+        // outside. It closes the dialog and leaves focus on the page, where the
+        // menu wouldn't hear Escape any more, so the menu closes with it.
+        const closeOutside = (event: PointerEvent) => {
+            const target = event.target as Element;
+            if (!rootRef.current?.contains(target) && !target.closest("[role='dialog']")) setOpenOn(null);
+        };
+        document.addEventListener("pointerdown", closeOutside, true);
+        return () => document.removeEventListener("pointerdown", closeOutside, true);
+    }, [open]);
+
+    return <div ref={rootRef} className="topbar-menu"
+        onKeyDown={(event) => { if (open && event.key === "Escape") closeToButton(); }}
+        onBlur={(event) => {
+            // Tabbing on into the page closes the menu so it doesn't cover
+            // what has focus. A dialog opening over it doesn't: the dialog
+            // returns focus to the link it was opened from.
+            const next = event.relatedTarget;
+            if (next && !event.currentTarget.contains(next) && !next.closest("[role='dialog']")) setOpenOn(null);
+        }}>
+        <button ref={buttonRef} type="button" className="btn topbar-menu-button" aria-expanded={open} aria-controls={open ? panelId : undefined}
+            onClick={() => {
+                // Safari doesn't focus a clicked button, and Escape is only
+                // heard while focus is in the menu.
+                buttonRef.current?.focus();
+                setOpenOn(open ? null : location.key);
+            }}>
+            <span className={`engine-dot${healthy ? " ok" : ""}`} />{t("ui.navigation.menu")}<Icon name="menu" size={15} />
+        </button>
+        {/* tabIndex keeps focus, and with it Escape, in the menu when the
+            space between the links is clicked. */}
+        {open && <div id={panelId} className="topbar-menu-panel" tabIndex={-1}
+            onClick={(event) => { if ((event.target as Element).closest("a, button")) closeToButton(); }}>
+            {children}
+        </div>}
+    </div>;
+}
+
 export interface AppUpdateOutletContext {
     presentManualUpdateResult: (status: AppUpdateStatus) => void;
     dismissUpdateVersion: (version: string) => void;
@@ -36,6 +160,7 @@ export default function MainLayout() {
     const [updateStatus, setUpdateStatus] = useState<AppUpdateStatus | null>(null);
     const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(null);
     const [otherModalOpen, setOtherModalOpen] = useState(false);
+    const { rowRef, folded } = useFoldedRow();
     const runSession = useRef(0);
     const runGeneration = useRef(0);
     const runOwner = useRef<{ session: number; generation: number } | null>(null);
@@ -165,22 +290,31 @@ export default function MainLayout() {
         setRunDialog("backup");
     };
 
+    // Shown in the header's row, or in the menu when the row doesn't fit.
+    const pageLinks = navItems.map((item) => <NavLink key={item.to} to={item.to} end={item.end}
+        className={({ isActive }) => isActive || (item.restore && location.pathname.startsWith("/restore")) ? "active" : undefined}>
+        {item.label()}
+    </NavLink>);
+    const systemLink = <NavLink to="/system" className={({ isActive }) => `btn system-link${isActive ? " active" : ""}`}><span className={`engine-dot${engine?.healthy ? " ok" : ""}`} />{t("ui.navigation.system")}</NavLink>;
+    const runJobsButton = <button className="btn primary topbar-backup" disabled={runPending} onClick={openLauncher}><Icon name="play" size={14} />{t("ui.backup.runJobsNow")}</button>;
+
     return <div className="shell">
         <header className="topbar"><div className="topbar-inner">
             <Link to="/" className="brand" aria-label={t("ui.layouts.mainlayout.replicaro.dashboard")}>
                 <img className="brand-wordmark brand-wordmark-dark" src="/replicaro-wordmark-white.png" alt="" />
                 <img className="brand-wordmark brand-wordmark-light" src="/replicaro-wordmark-teal.png" alt="" />
             </Link>
-            <nav className="topnav" aria-label={t("ui.layouts.mainlayout.primary.navigation")}>
-                {navItems.map((item) => <NavLink key={item.to} to={item.to} end={item.end}
-                    className={({ isActive }) => isActive || (item.restore && location.pathname.startsWith("/restore")) ? "active" : undefined}>
-                    {item.label()}
-                </NavLink>)}
-            </nav>
-            <div className="topbar-actions">
-                <Tooltip content={t("ui.navigation.settings")}><NavLink to="/system" className={({ isActive }) => `btn system-link${isActive ? " active" : ""}`}><span className={`engine-dot${engine?.healthy ? " ok" : ""}`} />{t("ui.navigation.system")}</NavLink></Tooltip>
-                <button className="btn primary topbar-backup" disabled={runPending} onClick={openLauncher}><Icon name="play" size={14} />{t("ui.backup.runJobsNow")}</button>
+            <div ref={rowRef} className={`topbar-row${folded ? " folded" : ""}`}>
+                <nav className="topnav" aria-label={t("ui.layouts.mainlayout.primary.navigation")}>{pageLinks}</nav>
+                <div className="topbar-actions">
+                    <Tooltip content={t("ui.navigation.settings")}>{systemLink}</Tooltip>
+                    {runJobsButton}
+                </div>
             </div>
+            {folded && <HeaderMenu healthy={Boolean(engine?.healthy)}>
+                <nav aria-label={t("ui.layouts.mainlayout.primary.navigation")}>{pageLinks}{systemLink}</nav>
+                {runJobsButton}
+            </HeaderMenu>}
         </div></header>
         <main className="content"><Outlet context={{ presentManualUpdateResult, dismissUpdateVersion } satisfies AppUpdateOutletContext} /></main>
 

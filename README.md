@@ -62,7 +62,7 @@ Whole snapshot restore is supported too, of course.
 
 ### Snapshots
 
-Backups in Replicaro are stored in snapshots. Browse a snapshot's contents before restoring it. Restore everything or pick one file.
+Backups in Replicaro are stored in snapshots. Browse a snapshot's contents before restoring it. Restore everything or pick one file. Compare the difference between two snapshots to see what was added, removed, or changed.
 
 ![Replicaro Restore page in Dark theme](./readme-assets/restore-dark.png)
 
@@ -102,7 +102,7 @@ Don't want to search? No problem. You can also explore a vault just like a folde
     <tr><td width="760">SFTP/SSH</td><td align="center" width="240">✓</td></tr>
     <tr><td width="760">WebDAV (e.g., Nextcloud, ownCloud, Apache, nginx, and more)</td><td align="center" width="240">✓</td></tr>
     <tr><td width="760">Local, external, and mounted storage</td><td align="center" width="240">✓</td></tr>
-    <tr><td width="760">Any remote supported by Rclone</td><td align="center" width="240">✓</td></tr>
+    <tr><td width="760">Any remote supported by Rclone. Over 70 destinations supported.</td><td align="center" width="240">✓</td></tr>
   </tbody>
 </table>
 
@@ -144,7 +144,7 @@ Build backup jobs around your data. No need to understand command-line.
 
 - **Multi-vault backups made easy.**
 
-  - Pick as many vaults as you want for one backup job to save into. Mix and match local, remote, Restic, and Kopia vaults. No problem.
+  - Pick as many vaults as you want for one backup job to save into. Mix and match local, remote, Restic, and Kopia vaults. No problem. Replicaro makes it easy to implement a 3-2-1 backup strategy.
 
 - **Simple + advanced scheduling and retention.**
 

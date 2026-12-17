@@ -85,6 +85,9 @@ type RestoreSelectionItem struct {
 	Content      *RestoreContentReference `json:"content,omitempty"`
 	Path         string                   `json:"path"`
 	NativeRootID string                   `json:"nativeRootId,omitempty"`
+	// TargetPath is this item's own destination folder. A request gives one to
+	// every item (the request's TargetPath is then unused) or to none.
+	TargetPath string `json:"targetPath,omitempty"`
 	// fileRoot is never decoded from a request. restoreSelection sets it to
 	// the item's native root when it has confirmed that an empty-path item is
 	// a version of a single-file source.
@@ -99,8 +102,15 @@ type RestoreSelectionRequest struct {
 }
 
 type RestoreSelectionItemResult struct {
-	SnapshotID          string `json:"snapshotId"`
-	Path                string `json:"path"`
+	SnapshotID string `json:"snapshotId"`
+	Path       string `json:"path"`
+	// TargetPath repeats the item's own destination folder, if it had one.
+	TargetPath string `json:"targetPath,omitempty"`
+	// DestinationRelative is where the item lands below its destination folder
+	// (slash-separated). Empty for a folder whose contents go directly into it,
+	// and for an item that wasn't passed to the engine. An item whose restore
+	// was cancelled or failed has it too: there it says where the item was going,
+	// not that anything was written.
 	DestinationRelative string `json:"destinationRelative,omitempty"`
 	Domain              string `json:"domain"`
 	Status              string `json:"status"`

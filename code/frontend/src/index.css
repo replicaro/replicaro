@@ -519,15 +519,34 @@ pre {
     backdrop-filter: blur(10px);
 }
 
+/* The logo, then the row of links and buttons. When that row doesn't fit, the
+   menu button is placed over it, in the same grid cell, so the button never
+   takes room from the row that MainLayout.tsx measures. */
 .topbar-inner {
-    display: flex;
+    display: grid;
     width: 100%;
     max-width: 1160px;
     height: 100%;
     margin: 0 auto;
+    grid-template-columns: auto minmax(0, 1fr);
     align-items: center;
     gap: 28px;
     padding: 0 36px;
+}
+
+.topbar-row {
+    display: flex;
+    min-width: 0;
+    grid-area: 1 / 2;
+    align-items: center;
+    gap: 28px;
+}
+
+/* Invisible and out of the tab order, but still laid out: its size decides
+   when the links fit again. Don't use display: none here. */
+.topbar-row.folded {
+    overflow: hidden;
+    visibility: hidden;
 }
 
 .brand {
@@ -555,10 +574,11 @@ pre {
     display: var(--wordmark-light-display);
 }
 
+/* The links take the space left over but never shrink below their labels, so
+   that a row that is too narrow can be recognised (see MainLayout.tsx). */
 .topnav {
     display: flex;
-    min-width: 0;
-    flex: 1;
+    flex: 1 0 auto;
     gap: 4px;
 }
 
@@ -588,7 +608,8 @@ pre {
     gap: 8px;
 }
 
-.topbar .system-link {
+.topbar .system-link,
+.topbar .topbar-menu-button {
     min-height: 36px;
     padding: 8px 14px;
     border-color: var(--chrome-hairline);
@@ -596,7 +617,9 @@ pre {
 }
 
 .topbar .system-link:hover:not(:disabled),
-.topbar .system-link.active {
+.topbar .system-link.active,
+.topbar .topbar-menu-button:hover:not(:disabled),
+.topbar .topbar-menu-button[aria-expanded="true"] {
     background: var(--chrome-surface);
     color: var(--chrome-text);
 }
@@ -620,6 +643,73 @@ pre {
 
 .topbar .engine-dot.ok {
     background: var(--chrome-ok);
+}
+
+.topbar-menu {
+    position: relative;
+    grid-area: 1 / 2;
+    justify-self: end;
+}
+
+/* Colored like the app's other popups, not like the top bar: in the neutral
+   theme the bar is dark while popups are light. */
+.topbar-menu-panel {
+    position: absolute;
+    top: calc(100% + 10px);
+    display: grid;
+    width: max-content;
+    min-width: 220px;
+    max-width: calc(100vw - 36px);
+    max-height: calc(100dvh - 76px);
+    gap: 8px;
+    padding: 8px;
+    border: 1px solid var(--hairline);
+    border-radius: 14px;
+    outline: none;
+    background: var(--modal);
+    box-shadow: 0 12px 32px var(--shadow);
+    inset-inline-end: 0;
+    overflow-y: auto;
+}
+
+.topbar-menu-panel nav {
+    display: grid;
+    gap: 2px;
+}
+
+.topbar .topbar-menu-panel a {
+    min-height: 40px;
+    justify-content: flex-start;
+    padding: 9px 14px;
+    border: 0;
+    border-radius: 8px;
+    color: var(--text-muted);
+    font-size: 14.5px;
+    font-weight: 500;
+    white-space: normal;
+}
+
+/* :not(:disabled) changes nothing for a link. It is there so that this rule
+   outranks the top bar's own hover rule for .system-link above, whose text
+   color is made for the bar and can't be read on a light panel. */
+.topbar .topbar-menu-panel a:hover:not(:disabled),
+.topbar .topbar-menu-panel a.active {
+    background: var(--surface-raised);
+    color: var(--text);
+}
+
+/* A long label wraps here like the links above, so that it isn't cut off and
+   the panel doesn't scroll sideways when the text is enlarged. */
+.topbar-menu-panel .topbar-backup {
+    white-space: normal;
+}
+
+.topbar-menu-panel .engine-dot {
+    background: var(--danger);
+}
+
+.topbar-menu-panel .engine-dot.ok {
+    background: var(--ok);
 }
 
 .content {
@@ -2376,11 +2466,19 @@ button.protection-ring { cursor: pointer; }
 @media (max-width: 520px) {
 	.rclone-remote-variable { grid-template-columns: minmax(0, 1fr); }
 	.rclone-remote-variable > .btn { justify-self: start; }
-	.rclone-remote-dialog-footer { flex-wrap: wrap; }
-	.rclone-remote-dialog-footer > .btn { max-width: 100%; white-space: normal; }
+	.rclone-remote-dialog-footer,
+	.connect-recovery-footer { flex-wrap: wrap; }
+	.rclone-remote-dialog-footer > .btn,
+	.connect-recovery-footer > .btn { max-width: 100%; white-space: normal; }
 }
 .recovery-fallback-message { display: grid; gap: 10px; }
 .recovery-fallback-message p { margin: 0; }
+/* On a vault card its paragraphs go below each other, unlike the card's other lines. */
+.vault-identity > .recovery-fallback-message { display: grid; }
+.connect-recovery-warning { margin: 0; }
+.connect-recovery-note { margin: 0; color: var(--text-muted); }
+.connect-recovery-vault { display: grid; gap: 4px; min-width: 0; padding: 12px 14px; border: 1px solid var(--hairline); border-radius: 8px; color: var(--text-muted); }
+.connect-recovery-vault strong { color: var(--text); font-weight: 500; overflow-wrap: anywhere; }
 .recovery-jobs, .unowned-snapshots, .recovered-job-form { display: grid; gap: 10px; min-width: 0; padding: 14px; border: 1px solid var(--hairline); border-radius: 8px; }
 .recovery-job span, .unowned-source-identity, .unowned-action-heading { display: grid; gap: 3px; }
 .unowned-snapshots h3, .recovered-job-form h3 { margin: 0; }
@@ -3375,10 +3473,6 @@ select option {
     text-transform: uppercase;
 }
 
-.snapshot-header-spacer {
-    width: 204px;
-}
-
 .snapshot-row:hover {
     background: var(--surface);
 }
@@ -3448,8 +3542,13 @@ select option {
     text-align: start;
 }
 
+/* A Restic backup that has a job's tag and several source folders gets a Browse
+   button for each of them. They wrap instead of covering the columns before
+   them. Backups made outside Replicaro are listed under one root and have one
+   button. */
 .snapshot-actions {
     display: flex;
+    flex-wrap: wrap;
     width: auto;
     min-width: 0;
     justify-content: flex-end;
@@ -3711,7 +3810,8 @@ select option {
     font-size: 11px;
 }
 
-.file-row .restore-file {
+.file-row .restore-file,
+.compare-dialog .restore-file {
     color: var(--accent);
     font-family: "JetBrains Mono", monospace;
     font-size: 10px;
@@ -3765,6 +3865,235 @@ select option {
 
 .file-empty {
     padding: 0 16px;
+}
+
+/* Comparing two backups. The table has two wide columns besides the names,
+   so this is the widest dialog. Every state keeps the width, so the dialog
+   doesn't jump when a comparison ends. */
+.modal.wide:has(.compare-dialog) {
+    width: min(100%, 920px);
+}
+
+.compare-subject {
+    margin: 0 0 18px;
+    color: var(--text-muted);
+    font-size: 14px;
+    overflow-wrap: anywhere;
+}
+
+.compare-pickers,
+.compare-cards {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+}
+
+.compare-pickers {
+    margin-bottom: 18px;
+}
+
+/* Only for screen readers: the filters show the same counts. */
+.compare-summary {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+}
+
+.compare-state {
+    display: grid;
+    justify-items: start;
+    gap: 6px;
+    padding: 22px 24px;
+    border: 1px solid var(--hairline);
+    border-radius: 12px;
+}
+
+.compare-state .btn {
+    margin-top: 10px;
+}
+
+.compare-state strong {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    font-size: 15px;
+    font-weight: 600;
+}
+
+.compare-state .spinner {
+    color: var(--accent);
+}
+
+.compare-state p {
+    margin: 0;
+    color: var(--text-muted);
+    font-size: 13.5px;
+    overflow-wrap: anywhere;
+}
+
+.compare-filters {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 14px;
+}
+
+.compare-filters .filter-pills {
+    gap: 8px;
+}
+
+.compare-filters .filter-pills button {
+    min-height: 32px;
+}
+
+/* Takes what the chips leave, or a line of its own when that is too little. */
+.compare-filters input {
+    flex: 1 1 200px;
+    width: auto;
+    border-radius: 999px;
+    padding-block: 6px;
+    font-size: 13px;
+}
+
+.compare-table {
+    border: 1px solid var(--hairline);
+    border-radius: 12px;
+}
+
+.compare-header,
+.compare-row {
+    display: grid;
+    grid-template-columns: 112px minmax(0, 1fr) 206px 206px;
+    align-items: start;
+    column-gap: 16px;
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--rule-soft);
+}
+
+.compare-header {
+    padding-block: 9px;
+    color: var(--text-faint);
+    font-family: "JetBrains Mono", monospace;
+    font-size: 11.5px;
+    letter-spacing: 0.06em;
+}
+
+.compare-row:last-child {
+    border-bottom: 0;
+}
+
+.compare-change {
+    color: var(--text-muted);
+    font-size: 13px;
+    font-weight: 600;
+    overflow-wrap: anywhere;
+}
+
+.compare-change.added { color: var(--ok); }
+.compare-change.removed { color: var(--danger); }
+.compare-change.changed { color: var(--warn); }
+
+/* Two sides share a narrow row, so a long label wraps instead of being cut. */
+.compare-dialog .restore-file {
+    overflow-wrap: anywhere;
+    white-space: normal;
+}
+
+/* A long path wraps; its icon stays at the first line. */
+.compare-row .file-name {
+    align-items: start;
+    font-size: 14px;
+}
+
+.compare-row .file-name > svg {
+    margin-top: 2px;
+    color: var(--text-faint);
+}
+
+.compare-row .file-name.folder > svg {
+    color: var(--accent);
+}
+
+.compare-side {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    min-width: 0;
+    gap: 3px;
+    color: var(--text-muted);
+    font-size: 12.5px;
+    line-height: 1.4;
+}
+
+.compare-size {
+    color: var(--text);
+    font-family: "JetBrains Mono", monospace;
+    font-size: 12px;
+}
+
+.compare-missing {
+    color: var(--text-faint);
+}
+
+.compare-side-label {
+    display: none;
+    color: var(--text-faint);
+}
+
+.compare-no-matches {
+    margin: 0;
+    padding: 34px 20px;
+    border: 1px solid var(--hairline);
+    border-radius: 12px;
+    color: var(--text-muted);
+    text-align: center;
+}
+
+/* Longer than a phone's width in some languages, so the text wraps. */
+.compare-show-more {
+    max-width: 100%;
+    height: auto;
+    margin-top: 12px;
+    white-space: normal;
+}
+
+.compare-note {
+    margin: 14px 0 0;
+    color: var(--text-faint);
+    font-size: 12.5px;
+}
+
+.compare-file-summary {
+    margin: 0 0 14px;
+    font-size: 14.5px;
+}
+
+.compare-file-summary .compare-change {
+    font-size: inherit;
+}
+
+.compare-card {
+    display: grid;
+    align-content: start;
+    gap: 5px;
+    min-width: 0;
+    padding: 18px 20px;
+    border: 1px solid var(--hairline);
+    border-radius: 12px;
+    background: var(--surface-subtle);
+    color: var(--text-muted);
+    font-size: 13px;
+}
+
+.compare-card strong {
+    color: var(--text);
+    font-size: 15px;
+    font-weight: 600;
 }
 
 .browse-footer {
@@ -3926,6 +4255,88 @@ select option {
 	color: var(--text-faint);
 	font-size: 11.5px;
 	line-height: 1.45;
+}
+
+/* Shown when a vault's File History cache can't be used. Same tone for every
+   reason: the cache is unusable either way, and the body says whether it is
+   likely to come back on its own. */
+.metadata-cache-notice {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: flex-start;
+	justify-content: space-between;
+	gap: 14px;
+	padding: 14px 16px;
+	border: 1px solid color-mix(in srgb, var(--danger) 30%, transparent);
+	border-radius: 10px;
+	background: color-mix(in srgb, var(--danger) 6%, transparent);
+}
+
+.metadata-cache-notice-text {
+	display: flex;
+	flex: 1 1 480px;
+	flex-direction: column;
+	gap: 5px;
+	min-width: 0;
+}
+
+.metadata-cache-notice-text strong {
+	color: var(--danger);
+	font-size: 14px;
+	font-weight: 600;
+}
+
+.metadata-cache-notice-text p {
+	margin: 0;
+	color: var(--text-muted);
+	font-size: 13px;
+	line-height: 1.5;
+}
+
+.metadata-cache-notice-actions {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+}
+
+.metadata-cache-dialog-points {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	margin: 0 0 14px;
+	padding-left: 18px;
+	color: var(--text-muted);
+	font-size: 13.5px;
+	line-height: 1.6;
+}
+
+.metadata-cache-dialog-warning {
+	margin: 0 0 14px;
+	padding: 11px 13px;
+	border: 1px solid color-mix(in srgb, var(--warn) 35%, transparent);
+	border-radius: 10px;
+	background: color-mix(in srgb, var(--warn) 7%, transparent);
+	color: var(--warn);
+	font-size: 13px;
+	line-height: 1.5;
+}
+
+.metadata-cache-dialog-progress {
+	margin: 0;
+	color: var(--text-muted);
+	font-size: 13px;
+	line-height: 1.5;
+}
+
+/* While the cache is being deleted the button is marked aria-disabled, so it
+   keeps the focus, and looks like a disabled button. */
+.modal-footer .btn.danger[aria-disabled="true"] {
+	border-color: var(--danger);
+	background: var(--danger);
+	cursor: not-allowed;
+	opacity: 0.72;
+	transform: none;
+	box-shadow: none;
 }
 
 .find-file-workspace {
@@ -4270,8 +4681,7 @@ select option {
 
 .find-result-main .mono,
 .find-result-meta,
-.find-selected-item,
-.find-confirm-destination {
+.find-selected-item {
     color: var(--text-faint);
     font-size: 11px;
 }
@@ -4342,6 +4752,13 @@ select option {
 
 .find-mode-panel {
     margin-bottom: 20px;
+}
+
+/* "Restore to": the same row of options as the tabs above it, with two wider
+   columns and a label. */
+.find-destination-switch .find-mode-tabs {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    margin: 0;
 }
 
 .find-version-list {
@@ -4523,7 +4940,8 @@ select option {
 }
 
 .find-selected-item button:disabled,
-.file-row .restore-file:disabled {
+.file-row .restore-file:disabled,
+.compare-dialog .restore-file:disabled {
     color: var(--idle);
     cursor: not-allowed;
 }
@@ -4534,7 +4952,8 @@ select option {
    meanwhile it looks and reacts like a disabled button (the generic
    button:disabled look plus the rule above, without hover motion). */
 .find-selected-item button[aria-disabled="true"],
-.file-row .restore-file[aria-disabled="true"] {
+.file-row .restore-file[aria-disabled="true"],
+.compare-dialog .restore-file[aria-disabled="true"] {
     color: var(--idle);
     cursor: not-allowed;
     opacity: 0.72;
@@ -4558,6 +4977,58 @@ select option {
     overflow-wrap: anywhere;
 }
 
+/* One destination per item: each item's own field, a little inside its row. */
+.find-item-destination {
+    margin: 10px 6px 18px;
+}
+
+/* What happens to the items in the destination above, and the names that
+   change there. Paths have no spaces, so a long one breaks anywhere. */
+.find-destination-note {
+    margin: 10px 0 0;
+    color: var(--text-muted);
+    font-size: 12.5px;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+}
+
+.find-destination-note p,
+.find-destination-note ul {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+/* The lines read left to right; they still start at the page's own edge. */
+[dir="rtl"] .find-destination-note li {
+    text-align: right;
+}
+
+/* The mark never starts a line of its own: the no-break space before it ties
+   it to its sentence, which holds for an inline box only without wrapping. */
+.find-help {
+    white-space: nowrap;
+}
+
+.find-help-mark {
+    display: inline-flex;
+    width: 17px;
+    height: 17px;
+    align-items: center;
+    justify-content: center;
+    border: 1px solid currentColor;
+    border-radius: 50%;
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1;
+    vertical-align: middle;
+}
+
+.find-selection-panel > .inline-error {
+    margin-top: 10px;
+    overflow-wrap: anywhere;
+}
+
 .find-restore-button {
     width: 100%;
     margin-top: 18px;
@@ -4567,6 +5038,7 @@ select option {
     overflow: hidden;
     border: 1px solid var(--hairline);
     border-radius: 10px;
+    margin-bottom: 18px;
 }
 
 .find-confirm-row {
@@ -4591,18 +5063,39 @@ select option {
     font-size: 11px;
 }
 
-.find-confirm-destination {
-    display: flex;
-    justify-content: space-between;
-    gap: 16px;
-    margin-top: 18px;
-    padding-top: 16px;
-    border-top: 1px solid var(--rule);
+/* A restore review shows every path whole and as written: long ones wrap, and
+   spaces in a name are kept. The label and the path run on as one line of text,
+   so a long label (German) or a long path doesn't squeeze the other. */
+.find-confirm-row .find-confirm-source,
+.restored-to strong {
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
 }
 
-.find-confirm-destination strong {
-    overflow-wrap: anywhere;
-    text-align: right;
+.restored-to {
+    color: var(--text-muted);
+    font-size: 13px;
+}
+
+.restored-to strong,
+.find-confirm-row .restored-to strong {
+    color: var(--text);
+    font-weight: 500;
+}
+
+.restore-review-id {
+    color: var(--text-muted);
+    font-family: "JetBrains Mono", monospace;
+    font-size: 13px;
+}
+
+.restore-review-overwrite {
+    margin: 0 0 18px;
+}
+
+.restore-review-overwrite strong {
+    color: var(--text);
+    font-weight: 500;
 }
 
 /* System */
@@ -4883,6 +5376,10 @@ select option {
         padding: 0 24px;
     }
 
+    .topbar-row {
+        gap: 16px;
+    }
+
     .content {
         padding: 42px 28px 80px;
     }
@@ -4943,89 +5440,10 @@ select option {
     }
 }
 
-@media (max-width: 860px) and (min-width: 701px) {
-    .topbar {
-        min-height: 64px;
-        height: auto;
-    }
-
-    .topbar-inner {
-        min-height: 64px;
-        height: auto;
-        flex-wrap: wrap;
-        gap: 8px 14px;
-        padding-top: 12px;
-        padding-bottom: 12px;
-    }
-
-    .brand {
-        flex: 1;
-    }
-
-    .topbar-actions {
-        order: 2;
-    }
-
-    .topnav {
-        order: 3;
-        width: 100%;
-        flex: 0 0 100%;
-    }
-
-    .topnav a {
-        flex: 1;
-        padding: 6px 10px;
-        text-align: center;
-    }
-
-    .find-file-workspace > .find-selection-panel {
-        max-height: calc(100vh - 144px);
-        top: 124px;
-    }
-}
-
 @media (max-width: 700px) {
-    .topbar {
-        min-height: 64px;
-        height: auto;
-    }
-
     .topbar-inner {
-        min-height: 64px;
-        height: auto;
-        flex-wrap: wrap;
-        gap: 8px 14px;
-        padding: 12px 18px;
-    }
-
-    .brand {
-        flex: 1;
-    }
-
-    .topbar-actions {
-        order: 2;
-        margin-left: auto;
-    }
-
-    .topbar-backup {
-        display: none;
-    }
-
-    /* Wrap the links into rows (two per row) rather than scrolling them
-       sideways: the old scroller hid its scrollbar, so on a phone the last
-       link was cut off with no sign that there was more to reach. A label too
-       long to share a row simply takes a row of its own. */
-    .topnav {
-        order: 3;
-        width: 100%;
-        flex: 0 0 100%;
-        flex-wrap: wrap;
-    }
-
-    .topnav a {
-        flex: 1 1 40%;
-        padding: 6px 10px;
-        text-align: center;
+        gap: 14px;
+        padding: 0 18px;
     }
 
     .content {
@@ -5381,6 +5799,40 @@ select option {
     .file-row .file-row-actions {
         max-width: none;
     }
+
+    /* A comparison's row: the change and the path, then both backups side by
+       side, each named because the header is gone. */
+    .compare-header {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        padding: 0;
+        border: 0;
+        overflow: hidden;
+        clip-path: inset(50%);
+        white-space: nowrap;
+    }
+
+    .compare-row {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        row-gap: 8px;
+    }
+
+    .compare-row > .compare-change,
+    .compare-row > .file-name {
+        grid-column: 1 / -1;
+    }
+
+    .compare-side-label {
+        display: block;
+    }
+}
+
+@media (max-width: 520px) {
+    .compare-pickers,
+    .compare-cards {
+        grid-template-columns: minmax(0, 1fr);
+    }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -5471,11 +5923,25 @@ body { font-size: 15.5px; }
 .system-label { font-size: 12px; letter-spacing: 0.07em; }
 .pager > span { font-size: 12.5px; }
 
-/* Restore */
+/* Restore. A row gets no wider than 910 px, and its buttons take 212 to 401 px
+   of that, depending on the language. The computer and the source share what is
+   left, and the source keeps at least 150 px. The rows and their headings take
+   the columns from the list around them, so that they line up whatever the
+   buttons' width. A browser without subgrid uses the fixed columns given
+   first: 290 px holds the English buttons, and longer ones wrap. */
 .snapshot-day > header span { font-size: 12.5px; }
 .snapshot-table-header { font-size: 11.5px; letter-spacing: 0.06em; }
+.snapshot-day > div {
+	display: grid;
+	grid-template-columns: minmax(100px, 5fr) 90px minmax(150px, 6fr) 66px auto;
+	column-gap: 18px;
+}
 .snapshot-row,
-.snapshot-table-header { grid-template-columns: minmax(140px, 180px) 90px minmax(0, 1fr) 66px auto; }
+.snapshot-table-header {
+	grid-column: 1 / -1;
+	grid-template-columns: minmax(100px, 5fr) 90px minmax(150px, 6fr) 66px 290px;
+	grid-template-columns: subgrid;
+}
 .snapshot-machine { min-width: 0; font-size: 13px; }
 .snapshot-row time { min-width: 56px; font-size: 13px; white-space: nowrap; }
 .snapshot-machine,
@@ -5500,8 +5966,7 @@ body { font-size: 15.5px; }
 .browse-tree-status { font-size: 12.5px; }
 .find-result-main .mono,
 .find-result-meta,
-.find-selected-item,
-.find-confirm-destination { font-size: 12.5px; }
+.find-selected-item { font-size: 12.5px; }
 .find-mode-tabs button { font-size: 12.5px; }
 .multiline-select,
 .multiline-select-option { font-size: 14.5px; }
@@ -5972,6 +6437,7 @@ input, select, textarea { font-size: 14.5px; }
     justify-self: stretch;
     justify-content: flex-start;
     gap: 6px;
+	flex-wrap: wrap; /* Reconnect and Browse leave no room for the icons in some languages. */
 }
 
 .protect-page .vault-row > .row-actions.vault-actions > a {
@@ -6100,10 +6566,18 @@ input, select, textarea { font-size: 14.5px; }
 	white-space: normal;
 }
 
-@media (max-width: 800px) {
+/* The row's buttons need about 290 px, and up to 400 px in some languages.
+   Below the width at which a row is at its widest, the source goes on a line of
+   its own and the computer's name gets what the buttons leave. Where that is
+   too little for a name, the buttons wrap. */
+@media (max-width: 1180px) {
+	.snapshot-day > div { grid-template-columns: minmax(92px, 1fr) 90px 66px auto; }
+
 	.snapshot-row,
 	.snapshot-table-header {
-		grid-template-columns: 130px 90px minmax(0, 1fr) auto;
+		grid-template-columns: minmax(92px, 1fr) 90px 66px 290px;
+		grid-template-columns: subgrid;
+		row-gap: 2px;
 	}
 
 	.snapshot-table-header span:nth-child(3) {
@@ -6129,14 +6603,18 @@ input, select, textarea { font-size: 14.5px; }
 		grid-column: 4;
 		grid-row: 1 / 3;
 		width: auto;
-		flex-direction: column;
+		flex-flow: row wrap;
 	}
 }
 
-@media (max-width: 520px) {
+@media (max-width: 620px) {
+	.snapshot-day > div { grid-template-columns: minmax(0, 1fr) 90px 78px; }
+
 	.snapshot-row,
 	.snapshot-table-header {
 		grid-template-columns: minmax(0, 1fr) 90px 78px;
+		grid-template-columns: subgrid;
+		row-gap: 12px;
 	}
 
 	.snapshot-actions {
@@ -6177,4 +6655,19 @@ body {
     box-shadow: var(--elevation-raised);
 }
 
-.snapshot-browse-unavailable.tooltip-trigger { cursor: not-allowed; opacity: .5; }
+/* Greyed out with colours, not opacity: the tooltip that says why is inside the
+   button and would turn see-through with it. */
+.btn.snapshot-browse-unavailable.tooltip-trigger,
+.btn.snapshot-compare-unavailable.tooltip-trigger {
+    border-color: color-mix(in srgb, var(--control-border) 50%, transparent);
+    background: transparent;
+    color: color-mix(in srgb, var(--text) 50%, transparent);
+    cursor: not-allowed;
+}
+
+/* Hovering moves the button, which keeps its tooltip in the button's own layer;
+   raise that above the buttons of the rows below. */
+.btn.snapshot-browse-unavailable.tooltip-trigger:is(:hover, :focus-visible),
+.btn.snapshot-compare-unavailable.tooltip-trigger:is(:hover, :focus-visible) {
+    z-index: 1;
+}

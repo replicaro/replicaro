@@ -222,6 +222,12 @@ function requireTimelineBatch(batch: DashboardTimeline) {
 	return batch;
 }
 
+// A run that has no record any more (log retention, for example) is left out of
+// what these two return, also when it was just seen running. There is nothing
+// left to show for it, and asking for it again would fail the same way on every
+// refresh, with its error above a page that is otherwise fine. Every other
+// failure still throws, so a run whose record couldn't be read is asked for
+// again.
 async function loadDashboardSnapshot(timelineFilter: DashboardTimelineFilter | null, timelineSearch: DashboardSearch | null, operationID: string, requiredOperationIDs: string[] = []) {
 	const exactIDs = [...new Set([...requiredOperationIDs, ...(operationID ? [operationID] : [])])];
 	const [stats, jobs, repos, timeline, passwordChanges, exactOperationGroups] = await Promise.all([
@@ -239,18 +245,10 @@ async function loadDashboardSnapshot(timelineFilter: DashboardTimelineFilter | n
 			() => null,
 		),
 		Promise.all(exactIDs.map(async (id) => {
-			const required = requiredOperationIDs.includes(id);
-			let absent = false;
-			const matches = await getOperation(id).catch((reason) => {
-				if (!required && isOperationNotFound(reason)) {
-					absent = true;
-					return [] as OperationEntry[];
-				}
-				throw reason;
-			});
-			if (absent) return [];
+			const matches = await getOperationIfRecorded(id);
+			if (matches === null) return [];
 			const exact = requireExactOperation(id, matches);
-			if (required && operationIsActive(exact)) {
+			if (requiredOperationIDs.includes(id) && operationIsActive(exact)) {
 				throw new Error(t("ui.overview.completedOperationLoadFailed"));
 			}
 			return [exact];
@@ -260,12 +258,21 @@ async function loadDashboardSnapshot(timelineFilter: DashboardTimelineFilter | n
 }
 
 async function loadRequiredTerminalOperations(ids: string[]) {
-	return Promise.all(ids.map(async (id) => {
-		const matches = await getOperation(id);
+	const found = await Promise.all(ids.map(async (id) => {
+		const matches = await getOperationIfRecorded(id);
+		if (matches === null) return [];
 		const exact = matches.find((operation) => operation.id === id);
 		if (!exact || operationIsActive(exact)) throw new Error(t("ui.overview.completedOperationLoadFailed"));
-		return exact;
+		return [exact];
 	}));
+	return found.flat();
+}
+
+function getOperationIfRecorded(id: string): Promise<OperationEntry[] | null> {
+	return getOperation(id).catch((reason) => {
+		if (isOperationNotFound(reason)) return null;
+		throw reason;
+	});
 }
 
 function operationIsActive(operation: OperationEntry) {
@@ -301,20 +308,25 @@ function operationLogPageLabel(page: OperationLogResponse) {
 	});
 }
 
-// The "Vaults' Size" and "Protected Data" tiles add up the saved sizes the
+// The "Vaults' Size" and "Jobs' Size" tiles add up the saved sizes the
 // Protect page's vault and job cards show (Repository.vaultSizeBytes,
 // BackupJob.sizeBytes) from the lists the dashboard already loads, and format
 // the sum the same way (readableSize). Showing the sums starts no measurement
 // and no request of its own. The one deliberate exception is a click on the
 // Vaults' Size tile (refresh below), which asks for a refresh of every vault;
 // only the click does, so opening or reloading the dashboard still never fans
-// out to every vault. The Protected Data tile has no such action: a job's
+// out to every vault. The Jobs' Size tile has no such action: a job's
 // size is taken from its own backups' output and has nothing to refresh. A
 // vault or job that was never measured has no size and is left out, so the
 // sum covers only part of them; the tooltip says how many were measured, so a
 // partial sum isn't read as the whole. With nothing measured the tile shows a
 // dash. On a right-to-left page the value keeps its number before its unit
 // ("1.8 TB", not "TB 1.8").
+//
+// label is "Vault's Size" or "Job's Size" for exactly one vault or job. It
+// follows the total that the count tile beside it shows, not how many were
+// measured: with one of three jobs measured the tile still speaks of the jobs,
+// and only the tooltip is about the measured ones.
 //
 // detail is one more tooltip line (the Vaults' Size tile's "Size Stats
 // Updated" time); it goes under the measured count when both are shown.
@@ -477,6 +489,7 @@ function operationStepLabel(kind: string) {
         case "metadata_cache_invalidation": return t("ui.operation.step.snapshotList");
         case "notification": return t("ui.operation.step.notification");
         case "vault_password_blocked": return t("ui.operation.step.passwordChangeBlocked");
+        case "vault_password_profile_unreadable":
         case "recovery_profile_publication": return t("ui.operation.step.recoveryProfile");
         default: return kind.replaceAll("_", " ");
     }
@@ -1042,6 +1055,22 @@ export default function Overview() {
 		return () => { active = false; };
 	}, [openOperationDetail, operations, resetOperationDetail, validOperationTargetID]);
 
+	const closeActiveOperation = () => {
+		querySelectedOperationID.current = "";
+		resetOperationDetail();
+		if (searchParams.has("operation")) {
+			const nextParams = new URLSearchParams(searchParams);
+			nextParams.delete("operation");
+			setSearchParams(nextParams, { replace: true });
+		}
+	};
+	// Held in a ref so the poll below can close the details without starting
+	// over, and reading the log again, whenever the address changes.
+	const closeActiveOperationRef = useRef(closeActiveOperation);
+	useEffect(() => {
+		closeActiveOperationRef.current = closeActiveOperation;
+	});
+
 	useEffect(() => {
 		if (!selectedActiveOperation) {
 			return;
@@ -1090,6 +1119,16 @@ export default function Overview() {
 			} catch (reason) {
 				if (!active || generation !== activeDetailGeneration.current ||
 					(reason instanceof DOMException && reason.name === "AbortError")) return;
+				// The run has no record any more: close its details, which would
+				// otherwise show it as running for good. Closing also takes the
+				// run out of the address, or every refresh would keep asking for
+				// it. Any other failure is asked for again.
+				if (isOperationNotFound(reason)) {
+					retainedTerminalOperations.current.delete(selectedActiveOperation.id);
+					setPinnedOperations((current) => current.filter((operation) => operation.id !== selectedActiveOperation.id));
+					closeActiveOperationRef.current();
+					return;
+				}
 				timer = window.setTimeout(() => void load(), 2000);
 			}
 		};
@@ -1228,6 +1267,11 @@ export default function Overview() {
         return <div className="page"><Loading /></div>;
     }
 
+    // One count for a count tile and the size tile beside it, so that their
+    // labels can't disagree ("Job" beside "Jobs' Size") when the dashboard
+    // figures and the lists were read at slightly different moments.
+    const vaultCount = stats?.repositoryCount ?? repos.length;
+    const jobCount = stats?.jobCount ?? jobs.length;
     const enabledJobs = jobs.filter((job) => job.enabled);
     const enabledTargets = enabledJobs.flatMap((job) => job.targets);
     const healthyJobs = enabledJobs.filter((job) => job.targets.length > 0 && job.targets.every((target) => target.lastStatus === "success"));
@@ -1474,15 +1518,6 @@ export default function Overview() {
 			setTimelineReloadKey((key) => key + 1);
 		});
 	};
-	const closeActiveOperation = () => {
-		querySelectedOperationID.current = "";
-		resetOperationDetail();
-		if (searchParams.has("operation")) {
-			const nextParams = new URLSearchParams(searchParams);
-			nextParams.delete("operation");
-			setSearchParams(nextParams, { replace: true });
-		}
-	};
 	const submitCancellation = async () => {
 		if (!selectedActiveOperation || cancelSubmitting || cancelAccepted) return;
 		setCancelSubmitting(true);
@@ -1625,13 +1660,13 @@ export default function Overview() {
                         </button>
                     )}
                     <div className="overview-stats">
-                        <div><Link to="/protect#vaults"><strong>{formatDisplayNumber(stats?.repositoryCount ?? repos.length)}</strong><span>{t("ui.pages.overview.vaults")}</span></Link></div>
+                        <div><Link to="/protect#vaults"><strong>{formatDisplayNumber(vaultCount)}</strong><span>{t("ui.pages.overview.vaults", { count: vaultCount })}</span></Link></div>
                         {/* With no vault there is nothing measured and nothing to refresh, so the tile is only a link showing its dash. */}
-                        <SizeTile to="/protect#vaults" sizes={repos.map((repo) => repo.vaultSizeBytes)} label={t("ui.overview.vaultsSize")} measuredText={(measured, count) => t("ui.overview.vaultsMeasured", { measured, count })}
+                        <SizeTile to="/protect#vaults" sizes={repos.map((repo) => repo.vaultSizeBytes)} label={t("ui.overview.vaultsSize", { count: vaultCount })} measuredText={(measured, count) => t("ui.overview.vaultsMeasured", { measured, count })}
                             detail={repos.length > 0 ? vaultSizeStatsUpdated(repos) : undefined}
                             refresh={repos.length > 0 ? { running: Boolean(stats?.vaultSizeRefreshing), onClick: refreshVaultSizes } : undefined} />
-                        <div><Link to="/protect#jobs"><strong>{formatDisplayNumber(stats?.jobCount ?? jobs.length)}</strong><span>{t("ui.pages.overview.jobs.2")}</span></Link></div>
-                        <SizeTile to="/protect#jobs" sizes={jobs.map((job) => job.sizeBytes)} label={t("ui.overview.protectedData")} measuredText={(measured, count) => t("ui.overview.jobsMeasured", { measured, count })} />
+                        <div><Link to="/protect#jobs"><strong>{formatDisplayNumber(jobCount)}</strong><span>{t("ui.pages.overview.jobs.2", { count: jobCount })}</span></Link></div>
+                        <SizeTile to="/protect#jobs" sizes={jobs.map((job) => job.sizeBytes)} label={t("ui.overview.jobsSize", { count: jobCount })} measuredText={(measured, count) => t("ui.overview.jobsMeasured", { measured, count })} />
                         <div className="ok"><strong>{formatDisplayNumber(stats?.successfulRuns ?? 0)}</strong><span>{t("ui.pages.overview.runs.ok")}</span></div>
                         <div className={hasIssues ? issueTone : ""}>
                             <button type="button" className="overview-stat-link" onClick={showIssues} aria-controls="timeline">

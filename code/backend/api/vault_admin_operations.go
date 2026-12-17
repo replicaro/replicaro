@@ -160,6 +160,7 @@ func changeVaultPasswordInBackground(op *trackedOperation, repositoryID, candida
 	}
 	if status == "failed" {
 		runner.RecordVaultPasswordChangeBlocking(op.db, op.id, repositoryID)
+		runner.RecordVaultPasswordChangeProfileUnreadable(op.db, op.id, err)
 	}
 	if result.Phase == "completed" {
 		_ = database.LogActivity(op.db, "Vault password changed")
@@ -278,7 +279,7 @@ func startVaultSettingsSave(db *sql.DB, runtimeManager *operationruntime.Manager
 	}
 	repo, err := database.GetRepository(db, req.RepositoryID)
 	if err != nil {
-		writeError(w, http.StatusNotFound, err)
+		writeError(w, lookupFailureStatus(err), err)
 		return
 	}
 	req.ConcurrencyMode, err = models.NormalizeConcurrencyModeForConnector(repo.Connector, req.ConcurrencyMode)
@@ -290,7 +291,7 @@ func startVaultSettingsSave(db *sql.DB, runtimeManager *operationruntime.Manager
 		if errors.Is(err, database.ErrRepositoryConnectionReserved) || errors.Is(err, database.ErrVaultPasswordChangeRecoveryRequired) {
 			writeError(w, http.StatusConflict, err)
 		} else {
-			writeError(w, http.StatusNotFound, err)
+			writeError(w, lookupFailureStatus(err), err)
 		}
 		return
 	}

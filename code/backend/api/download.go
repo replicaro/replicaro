@@ -221,7 +221,7 @@ func checkDownloadTarget(ctx context.Context, db *sql.DB, repo models.Repository
 	if !ready {
 		return downloadTarget{}, errDownloadNotReady
 	}
-	if models.PresentSnapshot(snapshot, repo.ProfileUUID, knownJobs).Presentation == models.SnapshotPresentationHidden {
+	if models.PresentSnapshot(snapshot, repo, knownJobs).Presentation == models.SnapshotPresentationHidden {
 		return downloadTarget{}, errDownloadNotFound
 	}
 	root, err := exactRestoreNativeRoot(snapshot, request.NativeRootID, true)
@@ -312,10 +312,13 @@ func issueDownloadTicket(db *sql.DB, tickets *downloadTickets, w http.ResponseWr
 	}
 	repo, err := repositoryByID(db, request.RepositoryID)
 	if err != nil {
-		writeError(w, http.StatusNotFound, err)
+		writeError(w, lookupFailureStatus(err), err)
 		return
 	}
 	target, err := checkDownloadTarget(r.Context(), db, repo, request)
+	if writeMetadataCacheProblem(w, db, db, repo.ID, err) {
+		return
+	}
 	if err != nil {
 		writeDownloadRefusal(w, err)
 		return
@@ -426,7 +429,7 @@ func (writer *downloadWriter) Write(value []byte) (int, error) {
 func serveDownload(db *sql.DB, runtimeManager *operationruntime.Manager, w http.ResponseWriter, r *http.Request, ticket downloadTicket) {
 	repo, err := repositoryByID(db, ticket.request.RepositoryID)
 	if err != nil {
-		writeError(w, http.StatusNotFound, err)
+		writeError(w, lookupFailureStatus(err), err)
 		return
 	}
 	if repo.ColdStorage {
@@ -655,7 +658,11 @@ func runDownloadOperation(db *sql.DB, runtimeManager *operationruntime.Manager, 
 		if !strings.HasSuffix(reason, ".") {
 			reason += "."
 		}
-		reason += fmt.Sprintf(" %d bytes were sent before it ended.", writer.sent)
+		// Approximate either way when a write was cut part-way: on Windows the
+		// cut write can report 0 bytes though the connection still delivers
+		// them, and elsewhere bytes already counted into net/http's buffer
+		// may never leave it.
+		reason += fmt.Sprintf(" About %d bytes were sent before it ended.", writer.sent)
 	}
 	stepStatus, stepOutput := "succeeded", result.Output
 	switch {

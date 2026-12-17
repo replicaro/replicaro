@@ -51,6 +51,10 @@ export interface Repository {
 	// Saved on the server; set when a job or background worker found that this
 	// vault needs a reconnect, cleared by a later success or a reconnect.
 	reconnectRequired?: boolean;
+	// Why, when it is known: the vault's recovery profile could not be opened.
+	// A wrong password and a damaged profile give the same native error, so this
+	// can't say which of the two it is.
+	reconnectReason?: "recovery_profile";
 	// Set only for an Any Rclone Remote vault. It never holds the rclone
 	// config password or a variable value.
 	rcloneRemote?: RcloneRemoteSettings;
@@ -133,6 +137,9 @@ export interface Snapshot {
 	 presentation?: "managed" | "unmanaged";
 	 managedJobId?: string;
 	 machineLabel?: string;
+	 // Equal for backups that can be compared with each other (same job or
+	 // source, same computer). Absent when the backup can't be compared.
+	 compareGroup?: string;
 }
 
 export interface ProtectedProfileJob {
@@ -192,6 +199,12 @@ export interface ExistingVaultPreview {
 	snapshots: Snapshot[];
 	importedSources?: string[];
 	profileDegraded?: boolean;
+	// Set when connecting also has to write a readable recovery profile:
+	// "repair" puts back the previous copy, "create" builds a new recovery
+	// profile from what this computer has saved. becomesVaultOwner is true when
+	// the vault-wide part is created again too. The page must show this and send
+	// the action back, so that nothing is replaced without the user's decision.
+	recovery?: { action: "repair" | "create"; becomesVaultOwner: boolean };
 	localJobConflicts?: Record<string, "enabled" | "disabled-reviewed">;
 	recoveredExclusions?: Record<string, string[]>;
 	kopiaExclusionDiscrepancies?: Record<string, string>;
@@ -360,6 +373,9 @@ export interface BackupJob {
 	skipNoBackupFolders: boolean;
 	skipCacheDirFolders: boolean;
 	skipMarkerFileName: string;
+	// Sent only when it is on. It has an effect only for Restic vaults, and
+	// only when Replicaro runs on Windows or macOS.
+	skipCloudOnlyFiles?: boolean;
     tag: string;
 	beforeScriptPath: string;
 	beforeScriptMustSucceed: boolean;
@@ -511,9 +527,10 @@ export interface OperationLogResponse {
 export interface DashboardIssue {
     id: string;
     timestamp: string;
-    // "kopia_policy_stuck" is a current condition of one Kopia vault, whose
-    // name is the title.
-    kind: "operation" | "log" | "kopia_policy_stuck";
+    // "kopia_policy_stuck" is a current condition of one Kopia vault, and
+    // "metadata_cache_unusable" one of a vault whose File History cache can't
+    // be used; for both the vault's name is the title.
+    kind: "operation" | "log" | "kopia_policy_stuck" | "metadata_cache_unusable";
     isNew?: boolean;
     operationKind?: string;
 	operationId?: string;

@@ -108,6 +108,50 @@ func CleanupKopiaConnectionUpdate(ctx context.Context, db *sql.DB, engine engine
 	return database.DeleteKopiaFilesystemReconnect(db, intent.RepositoryID, intent.IntentID)
 }
 
+// DropStaleRecoveryConnection removes a recovery or takeover that can never finish
+// (see database.DropStaleRecoveryConnection). The local engine files it leaves
+// are dealt with first:
+//
+//   - For a saved vault, its Kopia configuration may already be staged or in use,
+//     for another location or with other storage credentials than the saved vault
+//     has, so the previous configuration comes back. The saved vault, which this
+//     connection never changed, then works as before and can be reconnected or
+//     removed.
+//   - For a vault that isn't saved here, the engine configuration and cache under
+//     its ID are this connection's own, and no removal of a vault would ever
+//     clean them up. They are deleted, because the next Connect would go on using
+//     them: Kopia's configuration names the old location, and its cached format
+//     file still refuses a password that was changed in the meantime.
+//
+// CanonicalIdentity is the vault ID from the connection's payload, the same value
+// that becomes repositories.id, so a saved vault is always found by it. Only a
+// missing row counts as not saved; any other read error keeps the files and the
+// connection. If the process stops in between, the connection is still there and
+// the next attempt does the same again. The caller holds the vault lock, so the
+// vault can't be saved or removed meanwhile.
+func DropStaleRecoveryConnection(db *sql.DB, connectionID string) error {
+	connection, err := database.FindRepositoryConnectionIntentByID(db, connectionID)
+	if err != nil {
+		return err
+	}
+	update, err := database.FindKopiaFilesystemReconnect(db, connection.CanonicalIdentity)
+	if err == nil {
+		err = engines.RevertKopiaReconnect(update.RepositoryID, update.IntentID, update.PriorConfigSHA, update.StagedConfigSHA)
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if _, err := database.GetRepository(db, connection.CanonicalIdentity); errors.Is(err, sql.ErrNoRows) {
+		unsaved := models.Repository{ID: connection.CanonicalIdentity, Engine: connection.Engine}
+		if err := errors.Join(engines.CleanupRepositoryArtifacts(unsaved), engines.RemoveRepositoryCaches(unsaved)); err != nil {
+			return err
+		}
+	} else if err != nil {
+		return err
+	}
+	return database.DropStaleRecoveryConnection(db, connectionID)
+}
+
 // ContinueKopiaFilesystemReconnect is exported only so startup recovery can
 // resume the saved intent of a confirmed connection update. It is not a
 // general-purpose workflow and never publishes an automatic alias.

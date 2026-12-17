@@ -179,6 +179,7 @@ func Migrate(db *sql.DB) error {
 		skip_nobackup_folders INTEGER NOT NULL DEFAULT 0 CHECK (skip_nobackup_folders IN (0,1)),
 		skip_cachedir_folders INTEGER NOT NULL DEFAULT 0 CHECK (skip_cachedir_folders IN (0,1)),
 		skip_marker_file_name TEXT NOT NULL DEFAULT '',
+		skip_cloud_only_files INTEGER NOT NULL DEFAULT 0 CHECK (skip_cloud_only_files IN (0,1)),
 		tag TEXT NOT NULL DEFAULT '',
 		before_script_path TEXT NOT NULL DEFAULT '',
 		before_script_must_succeed INTEGER NOT NULL DEFAULT 0 CHECK (before_script_must_succeed IN (0,1)),
@@ -402,6 +403,7 @@ func Migrate(db *sql.DB) error {
 		kopia_policy_failing_since TEXT NOT NULL DEFAULT '',
 		profile_sync_last_failure_at TEXT NOT NULL DEFAULT '',
 		kopia_policy_last_failure_at TEXT NOT NULL DEFAULT '',
+		reconnect_reason TEXT NOT NULL DEFAULT '',
 		CHECK ((reconnect_required = 0 AND reconnect_source = '' AND reconnect_set_at = '') OR
 		       (reconnect_required = 1 AND reconnect_source <> '' AND reconnect_set_at <> '')),
 		FOREIGN KEY (repository_id) REFERENCES repositories(id) ON DELETE CASCADE
@@ -539,6 +541,12 @@ func Migrate(db *sql.DB) error {
 			}
 		}
 	}
+	// Why a vault needs a reconnect. A state saved before this column existed
+	// keeps an empty reason, which the vault card shows as the general line,
+	// until the next conclusive failure names one (MarkVaultReconnectRequired).
+	if err := addColumnIfMissing(tx, "vault_reconnect_state", "reconnect_reason", `TEXT NOT NULL DEFAULT ''`); err != nil {
+		return err
+	}
 	// The job's "skip the contents of any folder that contains ..." choices.
 	// Existing jobs start with all three of the user's own choices off. A job
 	// with a Kopia vault still skips CACHEDIR.TAG folders, because that box
@@ -553,6 +561,12 @@ func Migrate(db *sql.DB) error {
 		if err := addColumnIfMissing(tx, "backup_jobs", column.name, column.definition); err != nil {
 			return err
 		}
+	}
+	// The job's "skip cloud-only or on-demand files" choice. Existing jobs
+	// start with it off, so their backups keep reading cloud-only files.
+	if err := addColumnIfMissing(tx, "backup_jobs", "skip_cloud_only_files",
+		`INTEGER NOT NULL DEFAULT 0 CHECK (skip_cloud_only_files IN (0,1))`); err != nil {
+		return err
 	}
 	// A job's source can be a single file. The kind is its own column rather
 	// than part of the storage binding, so the binding format and every row

@@ -61,8 +61,9 @@ import (
 // removed. A merge of two backups' marks can't reproduce what Restic reports
 // for the two remaining backups compared directly, so it could show other
 // versions than a full rebuild; it would also need a merge rule for every pair
-// of marks, couldn't be redone after a cache rebuild, and a backup that lands
-// between two others would still need a diff. One new diff covers all of it.
+// of marks, couldn't be redone when the cache is indexed again, and a backup
+// that lands between two others would still need a diff. One new diff covers
+// all of it.
 
 // metadataComputerKey is the computer grouping File History uses for both the
 // computer label and the chains that versions are computed in: the
@@ -239,11 +240,12 @@ func metadataMarksNeededTx(ctx context.Context, reader metadataRowsReader, repos
 // `restic diff` against their previous backup and can get one now (the
 // previous backup is indexed; see metadataMarksNeeded), each with its cached
 // native roots (the paths diff prints are mapped through them).
-func MetadataSnapshotsNeedingMarks(ctx context.Context, db *sql.DB, repositoryID string) ([]MetadataMarksNeed, error) {
+func MetadataSnapshotsNeedingMarks(ctx context.Context, db *sql.DB, repositoryID string) (_ []MetadataMarksNeed, err error) {
 	handle, authority, release, err := metadataCacheReader(ctx, db, repositoryID)
 	if err != nil {
 		return nil, err
 	}
+	defer func() { err = handle.settle(err) }()
 	defer release()
 	tx, err := handle.readers.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -304,11 +306,12 @@ var ErrMetadataMarksStale = errors.New("metadata snapshot changed while its mark
 // files a `restic diff` against base reported, and records base. Paths that
 // aren't cached are skipped: the index has no history row for them, so a
 // mark there could never be shown.
-func StoreMetadataSnapshotMarks(ctx context.Context, db *sql.DB, repositoryID, snapshotID, base string, files []MetadataMarkedFile) error {
+func StoreMetadataSnapshotMarks(ctx context.Context, db *sql.DB, repositoryID, snapshotID, base string, files []MetadataMarkedFile) (err error) {
 	handle, _, err := metadataCacheWriter(ctx, db, repositoryID)
 	if err != nil {
 		return err
 	}
+	defer func() { err = handle.settle(err) }()
 	tx, err := handle.writer.BeginTx(ctx, nil)
 	if err != nil {
 		return err

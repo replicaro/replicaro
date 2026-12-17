@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -47,7 +48,8 @@ func (change ResticDiffChange) Removed() bool { return change.Modifier == "-" }
 // returns every change line. File History uses it to tell a file's versions
 // apart in Restic vaults: Restic's ls has no content ID, and diff is the only
 // native command that says whether a file changed between two snapshots,
-// including content changes that kept the size and modified time.
+// including content changes that kept the size and modified time. Restore's
+// Compare runs the same command and parser through resticSnapshotDiff.
 //
 // The command reads only folder metadata of the two snapshots (no file data)
 // and takes Restic's usual non-exclusive lock. Its output is parsed strictly:
@@ -55,7 +57,18 @@ func (change ResticDiffChange) Removed() bool { return change.Modifier == "-" }
 // statistics must name exactly the two snapshots asked for. Anything else is
 // a failure rather than a partial result, because a missing line would hide
 // a version.
+//
+// One loss isn't a failure here: the changes below a folder record Restic
+// couldn't read (see resticDiffReadEverything). Failing would mark the snapshot
+// as not indexed and take its good listing out of File History, so don't add
+// that check here without a product decision.
 func ResticSnapshotDiff(ctx context.Context, engine Engine, repo models.Repository, base, target string) ([]ResticDiffChange, string, error) {
+	return resticSnapshotDiff(ctx, engine, repo, base, target, false)
+}
+
+// resticSnapshotDiff is ResticSnapshotDiff; with complete it also fails when
+// Restic couldn't read everything it had to compare.
+func resticSnapshotDiff(ctx context.Context, engine Engine, repo models.Repository, base, target string, complete bool) ([]ResticDiffChange, string, error) {
 	inner := engine
 	if public, ok := engine.(*publicEngine); ok {
 		inner = public.Engine
@@ -85,7 +98,39 @@ func ResticSnapshotDiff(ctx context.Context, engine Engine, repo models.Reposito
 	if err != nil {
 		return nil, out, resticCommandFailure(&command.OutputProcessingFailure{Err: err}, true)
 	}
+	if complete {
+		stderr, err := capture.OpenStderr()
+		if err == nil {
+			err = resticDiffReadEverything(stderr)
+			_ = stderr.Close()
+		}
+		if err != nil {
+			return nil, out, resticCommandFailure(&command.OutputProcessingFailure{Err: err}, true)
+		}
+	}
 	return changes, out, nil
+}
+
+// resticDiffReadEverything looks for the only sign Restic gives when it
+// couldn't read a folder's record (a damaged pack file, for example): a line on
+// standard error that starts with "error: ". Restic then leaves out everything
+// below that folder, writes the statistics as usual and exits with 0. Notices
+// about its cache or lock start differently. The line names repository files,
+// so it isn't passed on. Check it again with every Restic upgrade
+// (cmd/restic/cmd_diff.go in Restic's source, and
+// TestRealCompareFailsOnADamagedFolderRecord).
+func resticDiffReadEverything(stderr io.Reader) error {
+	scanner := bufio.NewScanner(stderr)
+	scanner.Buffer(make([]byte, 64*1024), 8*1024*1024)
+	for scanner.Scan() {
+		if strings.HasPrefix(scanner.Text(), "error: ") {
+			return errors.New("restic diff could not read every folder of the two snapshots")
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return fmt.Errorf("read restic diff warnings: %w", err)
+	}
+	return nil
 }
 
 func parseResticDiff(output io.Reader, base, target string) ([]ResticDiffChange, error) {

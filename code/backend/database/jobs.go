@@ -267,7 +267,7 @@ const jobColumns = `id, name, source, source_storage_version, source_storage_key
 		source_storage_json, source_binding_state, resolved_source_path, resolved_source_observed_at, schedule, enabled,
 	COALESCE(next_run, ''), COALESCE(last_run, ''), retention,
 	retention_hourly, retention_daily, retention_weekly, retention_monthly, retention_yearly,
-	excludes, skip_nobackup_folders, skip_cachedir_folders, skip_marker_file_name, tag,
+	excludes, skip_nobackup_folders, skip_cachedir_folders, skip_marker_file_name, skip_cloud_only_files, tag,
 	before_script_path, before_script_must_succeed, after_script_path, after_script_must_succeed,
 	engine_settings, portable_target_ids, source_kind`
 
@@ -329,7 +329,7 @@ func scanJob(scan func(dest ...any) error) (models.BackupJob, error) {
 		&j.SourceStorageDescriptorJSON, &j.SourceBindingState, &j.ResolvedSourcePath,
 		&j.ResolvedSourceObservedAt, &j.Schedule, &j.Enabled, &j.NextRun, &j.LastRun,
 		&j.Retention, &hourly, &daily, &weekly, &monthly, &yearly,
-		&j.Excludes, &j.SkipNoBackupFolders, &j.SkipCacheDirFolders, &j.SkipMarkerFileName,
+		&j.Excludes, &j.SkipNoBackupFolders, &j.SkipCacheDirFolders, &j.SkipMarkerFileName, &j.SkipCloudOnlyFiles,
 		&j.Tag, &j.BeforeScriptPath, &j.BeforeScriptMustSucceed,
 		&j.AfterScriptPath, &j.AfterScriptMustSucceed, &settingsJSON, &targetIDsJSON, &j.SourceKind)
 	if err == nil {
@@ -554,7 +554,7 @@ func GetJob(db *sql.DB, id string) (models.BackupJob, error) {
 // instead.
 //
 // Included: name, source, schedule, the six retention values, excludes, the
-// three marker-file choices, tag,
+// three marker-file choices, the cloud-only files choice, tag,
 // both script paths and must-succeed flags, engine settings, the target vault
 // IDs, and the portable target IDs (profile sync merges other computers'
 // vaults into these, and connecting a vault adds a target and replaces engine
@@ -600,6 +600,7 @@ func jobDefinitionRevision(job models.BackupJob) string {
 		SkipNoBackupFolders     bool                  `json:"skipNoBackupFolders"`
 		SkipCacheDirFolders     bool                  `json:"skipCacheDirFolders"`
 		SkipMarkerFileName      string                `json:"skipMarkerFileName"`
+		SkipCloudOnlyFiles      bool                  `json:"skipCloudOnlyFiles,omitempty"`
 		Tag                     string                `json:"tag"`
 		BeforeScriptPath        string                `json:"beforeScriptPath"`
 		BeforeScriptMustSucceed bool                  `json:"beforeScriptMustSucceed"`
@@ -611,7 +612,7 @@ func jobDefinitionRevision(job models.BackupJob) string {
 	}{
 		job.Name, job.Source, job.Schedule, job.Retention,
 		job.RetentionHourly, job.RetentionDaily, job.RetentionWeekly, job.RetentionMonthly, job.RetentionYearly,
-		job.Excludes, job.SkipNoBackupFolders, job.SkipCacheDirFolders, job.SkipMarkerFileName,
+		job.Excludes, job.SkipNoBackupFolders, job.SkipCacheDirFolders, job.SkipMarkerFileName, job.SkipCloudOnlyFiles,
 		job.Tag, job.BeforeScriptPath, job.BeforeScriptMustSucceed,
 		job.AfterScriptPath, job.AfterScriptMustSucceed, engineSettings, targets, portable,
 	})
@@ -712,9 +713,9 @@ func CreateJob(db *sql.DB, job models.BackupJob) (string, error) {
 			source_binding_state, schedule, enabled, next_run, last_run, retention,
 		retention_hourly, retention_daily, retention_weekly, retention_monthly, retention_yearly,
 		excludes, skip_nobackup_folders, skip_cachedir_folders, skip_marker_file_name,
-		tag, before_script_path, before_script_must_succeed,
+		skip_cloud_only_files, tag, before_script_path, before_script_must_succeed,
 		after_script_path, after_script_must_succeed, engine_settings, portable_target_ids, source_kind)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		id, job.Name, job.Source, job.SourceStorageVersion, job.SourceStorageKey,
 		job.SourceStorageDescriptorJSON, func() string {
 			if job.SourceBindingState == "" {
@@ -724,7 +725,7 @@ func CreateJob(db *sql.DB, job models.BackupJob) (string, error) {
 		}(), job.Schedule, job.Enabled,
 		nextJobRunFrom(job.Schedule, time.Now()), job.Retention,
 		job.RetentionHourly, job.RetentionDaily, job.RetentionWeekly, job.RetentionMonthly, job.RetentionYearly,
-		job.Excludes, job.SkipNoBackupFolders, job.SkipCacheDirFolders, job.SkipMarkerFileName,
+		job.Excludes, job.SkipNoBackupFolders, job.SkipCacheDirFolders, job.SkipMarkerFileName, job.SkipCloudOnlyFiles,
 		job.Tag, job.BeforeScriptPath, job.BeforeScriptMustSucceed,
 		job.AfterScriptPath, job.AfterScriptMustSucceed, string(settingsJSON), string(portableJSON), job.SourceKind)
 	if err != nil {
@@ -917,7 +918,7 @@ func updateJob(db *sql.DB, job models.BackupJob, definitionEdit bool, expectedRe
 		retention = ?, retention_hourly = ?, retention_daily = ?, retention_weekly = ?,
 		retention_monthly = ?, retention_yearly = ?, excludes = ?,
 		skip_nobackup_folders = ?, skip_cachedir_folders = ?, skip_marker_file_name = ?,
-		tag = ?, enabled = ?, next_run = ?,
+		skip_cloud_only_files = ?, tag = ?, enabled = ?, next_run = ?,
 		before_script_path = ?, before_script_must_succeed = ?,
 		after_script_path = ?, after_script_must_succeed = ?,
 			engine_settings = ?, portable_target_ids = ? WHERE id = ?`,
@@ -929,7 +930,7 @@ func updateJob(db *sql.DB, job models.BackupJob, definitionEdit bool, expectedRe
 			return job.SourceBindingState
 		}(), job.Schedule, job.Retention,
 		job.RetentionHourly, job.RetentionDaily, job.RetentionWeekly, job.RetentionMonthly, job.RetentionYearly,
-		job.Excludes, job.SkipNoBackupFolders, job.SkipCacheDirFolders, job.SkipMarkerFileName,
+		job.Excludes, job.SkipNoBackupFolders, job.SkipCacheDirFolders, job.SkipMarkerFileName, job.SkipCloudOnlyFiles,
 		job.Tag, job.Enabled, nextRun, job.BeforeScriptPath, job.BeforeScriptMustSucceed,
 		job.AfterScriptPath, job.AfterScriptMustSucceed,
 		string(settingsJSON), string(portableJSON),
@@ -1102,8 +1103,8 @@ func validateJobSourceKindTransition(existing, next models.BackupJob, allowFirst
 // kind settling as a folder ("") or a file, in the same transaction that
 // saves its binding. It reports whether the kind changed.
 //
-// When an unknown import turns out to be a file, its exclusion and
-// marker-file settings are cleared in the same statement. Adopted imports are
+// When an unknown import turns out to be a file, its exclusion, marker-file
+// and cloud-only settings are cleared in the same statement. Adopted imports are
 // created without any, so they can only be there if the user edited the job
 // before enabling it; on one file they never had an effect, a file job is
 // never saved with them, and the Kopia job policy would otherwise keep their
@@ -1123,7 +1124,8 @@ func recordFirstBindingSourceKind(tx *sql.Tx, jobID, recordedKind, foundKind str
 	query := `UPDATE backup_jobs SET source_kind=? WHERE id=? AND source_kind='unknown'`
 	if foundKind == models.SourceKindFile {
 		query = `UPDATE backup_jobs SET source_kind=?, excludes='', skip_nobackup_folders=0,
-			skip_cachedir_folders=0, skip_marker_file_name='' WHERE id=? AND source_kind='unknown'`
+			skip_cachedir_folders=0, skip_marker_file_name='', skip_cloud_only_files=0
+			WHERE id=? AND source_kind='unknown'`
 	}
 	result, err := tx.Exec(query, foundKind, jobID)
 	if err != nil {
@@ -1140,6 +1142,10 @@ func recordFirstBindingSourceKind(tx *sql.Tx, jobID, recordedKind, foundKind str
 // when a row is read: a stored job must always load, so it can be shown,
 // corrected or deleted.
 //
+// The cloud-only choice counts as a folder setting: Restic applies its file
+// rules only to what it finds inside a folder, so a source that is itself a
+// file is read, and downloaded if necessary, whatever the choice says.
+//
 // Recovery doesn't call it. A recovered file job that carries these settings
 // can only come from a vault profile written by something other than these
 // save paths, and refusing it would block recovering the whole vault, so
@@ -1152,7 +1158,8 @@ func validateFileSourceOptions(job models.BackupJob) error {
 	if !job.IsFileSource() {
 		return nil
 	}
-	if job.SkipNoBackupFolders || job.SkipCacheDirFolders || job.SkipMarkerFileName != "" {
+	if job.SkipNoBackupFolders || job.SkipCacheDirFolders || job.SkipMarkerFileName != "" ||
+		job.SkipCloudOnlyFiles {
 		return ErrFileSourceExclusions
 	}
 	// Exclusions are one pattern per line. A line of only whitespace is
@@ -1185,7 +1192,7 @@ func sameSavedJobDefinition(left, right models.BackupJob) bool {
 		(left.SourceBindingState == right.SourceBindingState || left.SourceBindingState == "" && right.SourceBindingState == "bound" || left.SourceBindingState == "bound" && right.SourceBindingState == "") && left.Schedule == right.Schedule &&
 		left.Enabled == right.Enabled && models.RetentionPolicyEqual(left, right) && left.Excludes == right.Excludes &&
 		left.SkipNoBackupFolders == right.SkipNoBackupFolders && left.SkipCacheDirFolders == right.SkipCacheDirFolders &&
-		left.SkipMarkerFileName == right.SkipMarkerFileName &&
+		left.SkipMarkerFileName == right.SkipMarkerFileName && left.SkipCloudOnlyFiles == right.SkipCloudOnlyFiles &&
 		left.Tag == right.Tag && left.BeforeScriptPath == right.BeforeScriptPath &&
 		left.BeforeScriptMustSucceed == right.BeforeScriptMustSucceed && left.AfterScriptPath == right.AfterScriptPath &&
 		left.AfterScriptMustSucceed == right.AfterScriptMustSucceed && semanticEngineSettingsEqual(left.EngineSettings, right.EngineSettings) &&

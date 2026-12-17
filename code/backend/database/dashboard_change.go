@@ -5,16 +5,20 @@ import "sync/atomic"
 // dashboardChangeNotice holds the function set by NotifyDashboardChanges.
 var dashboardChangeNotice atomic.Pointer[func()]
 
-// NotifyDashboardChanges sets the function called after every database write
-// that can change what the dashboard's "Active now" list (ListActiveOperations)
-// or its Issues count (GetDashboardStats) shows: an operation queued, started,
-// finished, interrupted at startup or pruned, a warning or error written to
-// the activity log, the activity log cleared or pruned, and "Mark all as
-// reviewed". The desktop tray uses it to update its icon without polling.
+// NotifyDashboardChanges sets the function called after every change that can
+// change what the dashboard's "Active now" list (ListActiveOperations) or its
+// Issues count (GetDashboardStats) shows. Those are the database writes for an
+// operation queued, started, finished, interrupted at startup or pruned, a
+// warning or error written to the activity log, the activity log cleared or
+// pruned, and "Mark all as reviewed", and the in-memory note of a vault's File
+// History cache when it starts, stops or changes being an issue (see
+// metadataCacheNote). The desktop tray uses it to update its icon without
+// polling.
 //
 // notice is called on the writer's goroutine, after its write is committed,
-// so it must return at once and must not touch the database itself. nil turns
-// the notice off.
+// so it must return at once and must not touch the database itself; a cache
+// note announces its change while the cache registry is locked. nil turns the
+// notice off.
 //
 // A new write that changes either of those two queries has to call
 // dashboardChanged too; otherwise the tray keeps showing the old state until

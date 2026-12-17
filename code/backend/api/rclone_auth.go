@@ -1077,7 +1077,7 @@ func registerRcloneAuthHandlers(
 		}
 		repo, err := database.GetRepository(db, req.RepositoryID)
 		if err != nil {
-			writeError(w, http.StatusNotFound, err)
+			writeError(w, lookupFailureStatus(err), err)
 			return
 		}
 		if repo.Engine != engines.ResticID ||

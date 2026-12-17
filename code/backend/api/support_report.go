@@ -1083,7 +1083,7 @@ func supportOperationStepLabel(step supportOperationStep) string {
 			"integrity_cache_prepare",
 			"repository_integrity_check", "integrity_cache_cleanup", "kopia_policy_reconciliation",
 			"metadata_cache", "metadata_cache_invalidation",
-			runner.VaultPasswordChangeBlockingStep, vaultRemovalProfileStep),
+			runner.VaultPasswordChangeBlockingStep, runner.VaultPasswordChangeProfileStep, vaultRemovalProfileStep),
 		supportAllowedLabel(step.status, "running", "succeeded", "failed", "skipped", "warning", "interrupted"))
 }
 

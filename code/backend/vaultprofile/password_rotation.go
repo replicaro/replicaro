@@ -157,7 +157,9 @@ func (s Store) CapturePasswordRotationInventory(ctx context.Context, operationUU
 	}
 	for profileUUID := range profiles {
 		if _, exists := objects["profiles/"+profileUUID+"/profile.replicaro"]; !exists {
-			return inventory, fmt.Errorf("canonical protected profile %s is required", profileUUID)
+			// The profile is in the vault, only its main copy is gone: a damaged
+			// object like one that doesn't open.
+			return inventory, recoverableProfileRead(fmt.Errorf("canonical protected profile %s is required", profileUUID))
 		}
 	}
 	sort.Strings(protected)
@@ -925,16 +927,22 @@ func stripPasswordFence(s Store, object PasswordRotationObject, operationUUID st
 	return append([]byte(nil), object.Data...), nil
 }
 
-// removeOwnPasswordRotationPartialUploads deletes, without reading them, the
-// rclone partial uploads of this operation's own pending names. An earlier
-// publishing attempt that was cut off mid-upload leaves one behind, and a
-// resume can't overwrite it: the partial's hex suffix comes from the local
-// upload file, which every attempt writes anew, so rclone picks a different
-// partial name and never touches the old one. Without this the check below
-// would refuse every resume of the operation. The pending names are derived
-// from this operation's UUID, so no other writer uses them. Any other pending
-// object or partial upload is left alone and still fails the check.
-func removeOwnPasswordRotationPartialUploads(ctx context.Context, session *storeSession, inventory PasswordRotationInventory) error {
+// removeOwnPasswordRotationPendingObjects deletes, without reading them, what an
+// earlier publishing attempt of this operation left under its own pending names.
+// Without this the check below would refuse every resume of the operation.
+//
+// An attempt that stopped between uploading the new root and copying it onto
+// the main name leaves the finished pending object. Its content is still in the
+// local stage, and the root is uploaded again right after the check. An attempt
+// that was cut off mid-upload leaves an rclone partial upload, which a resume
+// can't overwrite: the partial's hex suffix comes from the local upload file,
+// which every attempt writes anew, so rclone picks a different partial name and
+// never touches the old one.
+//
+// The pending names are derived from this operation's UUID, so no other writer
+// uses them. Any other pending object or partial upload is left alone and still
+// fails the check.
+func removeOwnPasswordRotationPendingObjects(ctx context.Context, session *storeSession, inventory PasswordRotationInventory) error {
 	own := make(map[string]bool, len(inventory.Objects))
 	for _, object := range inventory.Objects {
 		name, err := derivedPendingName(object.Name, inventory.OperationUUID)
@@ -949,14 +957,17 @@ func removeOwnPasswordRotationPartialUploads(ctx context.Context, session *store
 	}
 	for name := range listed {
 		pendingName, partial := pendingPartialUploadBase(name)
-		if !partial || !own[pendingName] {
+		if !partial {
+			pendingName = name
+		}
+		if !own[pendingName] {
 			continue
 		}
 		if _, err := session.run(ctx, "deletefile", sidecarRemote+name); err != nil {
 			return err
 		}
 		if _, exists, err := statObject(ctx, session, sidecarRemote+name); err != nil || exists {
-			return fmt.Errorf("verify password-change partial upload cleanup")
+			return fmt.Errorf("verify password-change pending object cleanup")
 		}
 	}
 	return nil
@@ -1062,7 +1073,7 @@ func (s Store) PublishPasswordRotatedTree(ctx context.Context, inventory Passwor
 	if rootCanonical == nil {
 		return fmt.Errorf("password-change staging has no canonical root")
 	}
-	if err := removeOwnPasswordRotationPartialUploads(ctx, session, inventory); err != nil {
+	if err := removeOwnPasswordRotationPendingObjects(ctx, session, inventory); err != nil {
 		return err
 	}
 	if err := s.verifyPasswordRotatedObjectsBeforeRoot(ctx, session, inventory); err != nil {

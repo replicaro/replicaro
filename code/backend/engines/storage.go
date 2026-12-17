@@ -25,9 +25,11 @@ var supportedStorageConnectors = map[string]bool{
 }
 
 // userSafeConnectorError carries only a fixed connector option name/value and
-// static recovery direction. It is safe to preserve through an engine's
-// preparation boundary; all other private preparation failures use a generic
-// output-free public error.
+// static recovery direction, or Restic's own report that it couldn't open the
+// vault for a restore (see resticTree), which the restore command would print
+// into the same log. It is safe to preserve through an engine's preparation
+// boundary; all other private preparation failures use a generic output-free
+// public error.
 type userSafeConnectorError struct {
 	message string
 	// cause is kept only for errors.As on a typed error with the same

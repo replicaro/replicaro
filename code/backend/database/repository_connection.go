@@ -90,6 +90,7 @@ func ValidateRepositoryMutationAdmission(db *sql.DB, repositoryID string) error 
 type RepositoryConnectionIntent struct {
 	ID                     string            `json:"id"`
 	CanonicalIdentity      string            `json:"-"`
+	Engine                 string            `json:"-"`
 	Connector              string            `json:"connector"`
 	ColdStorage            bool              `json:"coldStorage"`
 	ArchiveWriteClass      string            `json:"archiveWriteClass,omitempty"`
@@ -127,13 +128,15 @@ func scanConnectionIntent(scan func(...any) error) (RepositoryConnectionIntent, 
 	}
 	var marker struct {
 		Repository struct {
+			Engine            string
 			ColdStorage       bool
 			ArchiveWriteClass string
 		}
 	}
 	if err := json.Unmarshal([]byte(value.PayloadJSON), &marker); err != nil {
-		return value, fmt.Errorf("decode repository connection cold-storage settings: %w", err)
+		return value, fmt.Errorf("decode repository connection engine and cold-storage settings: %w", err)
 	}
+	value.Engine = marker.Repository.Engine
 	value.ColdStorage = marker.Repository.ColdStorage
 	value.ArchiveWriteClass = marker.Repository.ArchiveWriteClass
 	return value, err
@@ -213,6 +216,15 @@ func reserveRepositoryConnection(db *sql.DB, canonicalIdentity, connector, locat
 	// facts stay in the immutable payload for exact retry validation but never
 	// merge or reject a new import by physical location.
 	canonicalIdentity = strings.TrimSpace(reserved.Repository.ID)
+	// Two more fields of the same payload: the connection publishes a root that
+	// names this profile as the vault owner, over one that can't be opened.
+	var recovery struct {
+		RecoverRoot bool
+		Repository  struct{ IsVaultOwner bool }
+	}
+	if err := json.Unmarshal(canonicalJSON, &recovery); err != nil {
+		return RepositoryConnectionIntent{}, fmt.Errorf("repository connection payload is invalid")
+	}
 	reviewedJSON, err := json.Marshal(reviewedOptions)
 	if err != nil {
 		return RepositoryConnectionIntent{}, fmt.Errorf("encode reviewed connector options: %w", err)
@@ -223,7 +235,7 @@ func reserveRepositoryConnection(db *sql.DB, canonicalIdentity, connector, locat
 	}
 	defer func() { _ = tx.Rollback() }()
 	if expectedExisting != nil {
-		if err := validateRepositoryUpdateReservation(tx, *expectedExisting); err != nil {
+		if err := validateRepositoryUpdateReservation(tx, *expectedExisting, recovery.RecoverRoot && recovery.Repository.IsVaultOwner); err != nil {
 			return RepositoryConnectionIntent{}, err
 		}
 	}
@@ -289,7 +301,16 @@ func reserveRepositoryConnection(db *sql.DB, canonicalIdentity, connector, locat
 	return FindRepositoryConnectionIntent(db, canonicalIdentity)
 }
 
-func validateRepositoryUpdateReservation(tx *sql.Tx, expected models.Repository) error {
+// validateRepositoryUpdateReservation refuses a reconnect of a saved vault that
+// changed since its review or has unfinished work of its own.
+//
+// recoversAsOwner is set for a confirmed recovery after which the root names
+// this profile as the vault owner. An unfinished takeover to this same profile
+// doesn't hold that recovery up: the takeover can't go on without a root that
+// opens, so refusing would leave this computer with no way out of either. The
+// takeover record stays, and Finish takeover completes it from any state once
+// the root names this profile.
+func validateRepositoryUpdateReservation(tx *sql.Tx, expected models.Repository, recoversAsOwner bool) error {
 	if err := requireRepositoryConnectionUnreserved(tx, expected.ID); err != nil {
 		return err
 	}
@@ -351,8 +372,10 @@ func validateRepositoryUpdateReservation(tx *sql.Tx, expected models.Repository)
 	var active int
 	if err := tx.QueryRow(`SELECT
 		(SELECT COUNT(*) FROM operations WHERE repository_id=? AND status IN ('queued','running')) +
-		(SELECT COUNT(*) FROM owner_transfer_operations WHERE repository_id=? AND state NOT IN ('completed','failed')) +
-		(SELECT COUNT(*) FROM kopia_filesystem_reconnect_intents WHERE repository_id=?)`, expected.ID, expected.ID, expected.ID).Scan(&active); err != nil {
+		(SELECT COUNT(*) FROM owner_transfer_operations WHERE repository_id=? AND state NOT IN ('completed','failed')
+			AND NOT (? AND to_profile_uuid=?)) +
+		(SELECT COUNT(*) FROM kopia_filesystem_reconnect_intents WHERE repository_id=?)`,
+		expected.ID, expected.ID, recoversAsOwner, expected.ProfileUUID, expected.ID).Scan(&active); err != nil {
 		return err
 	}
 	if active != 0 {
@@ -408,6 +431,31 @@ func CancelRepositoryConnectionIntent(db *sql.DB, id string) error {
 			return ErrRepositoryConnectionCannotCancel
 		}
 		return sql.ErrNoRows
+	}
+	return tx.Commit()
+}
+
+// DropStaleRecoveryConnection removes a connection that was replacing an
+// unreadable recovery profile and found it readable, or otherwise changed, or
+// that was taking over a vault whose root somebody else has written since. It
+// can never finish. Unlike CancelRepositoryConnectionIntent it accepts
+// every state: own profile and root may already have been written, but the local
+// save that would finish the connection is never reached. The Kopia
+// configuration change that only this connection could finish goes with it. Use
+// repositoryadmission.DropStaleRecoveryConnection, which first puts the
+// configuration in use back, or removes it if the vault isn't saved here.
+func DropStaleRecoveryConnection(db *sql.DB, id string) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`DELETE FROM kopia_filesystem_reconnect_intents WHERE repository_id=(
+		SELECT canonical_identity FROM repository_connection_intents WHERE id=?)`, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM repository_connection_intents WHERE id=?`, id); err != nil {
+		return err
 	}
 	return tx.Commit()
 }

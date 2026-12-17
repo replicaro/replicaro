@@ -86,6 +86,13 @@ function codedErrorMessage(code: string | undefined, body: unknown): string | un
 	switch (code) {
 		// Any work on a job whose deletion is queued or running.
 		case "job_being_deleted": return t("ui.protect.jobBeingDeleted");
+		// What the request names was deleted or removed in the meantime.
+		case "item_not_found": return t("ui.app.itemNotFound");
+		// The entered password opens the vault, but not the whole recovery
+		// profile, and this computer has nothing saved that tells damage from
+		// another computer's unfinished password change.
+		// The Connect form shows the same two paragraphs in place.
+		case "recovery_profile_corrupt": return `${t("ui.protect.recoveryProfileCorrupt")}\n\n${t("ui.protect.recoveryProfileCorruptImport")}`;
 		// New work for a vault whose removal is pending, and a second password
 		// change, settings save or removal of a vault.
 		case "vault_being_removed": return t("ui.protect.vaultBeingRemoved");
@@ -93,23 +100,37 @@ function codedErrorMessage(code: string | undefined, body: unknown): string | un
 		// Restore refusals made before any work is queued.
 		case "restore_destination_not_absolute": return t("ui.restore.destinationNotAbsolute");
 		case RESTORE_SELECTION_NAME_INVALID: return t("ui.restore.selectionNameInvalid");
-		case "restore_kopia_folder_selection": return t("ui.restore.kopiaFolderSelection");
-		case "restore_kopia_destination_missing": return t("ui.restore.kopiaDestinationMissing");
+		case "restic_same_name_files": return t("ui.restore.resticSameNameFiles", { label: t("ui.findFile.oneDestinationPerItem") });
 		// Browse of a snapshot root that is a single file. The Restore page
 		// disables Browse for these, but a snapshot list read before the root
 		// was indexed doesn't know yet, so the server's refusal can still reach
 		// a toast.
 		case "snapshot_root_is_file": return t("ui.restore.fileSourceBrowseUnavailable");
-		// The vault's backup data is being rebuilt; the request can be retried shortly.
+		// The vault's backup data is still being indexed; the request can be retried shortly.
 		case "metadata_not_ready": return t("ui.restore.metadataNotReady");
+		// The vault's File History cache can't be used. File History and
+		// Restore show their notice for these codes; anywhere else the toast
+		// names the reason.
+		case "metadata_cache_damaged": return t("ui.metadataCache.damagedTitle");
+		case "metadata_cache_newer": return t("ui.metadataCache.newerTitle");
+		case "metadata_cache_other_connection": return t("ui.metadataCache.otherConnectionTitle");
+		case "metadata_cache_upgrade_failed": return t("ui.metadataCache.upgradeFailedTitle");
+		case "metadata_cache_unavailable":
+		case "metadata_cache_blocked": return t("ui.metadataCache.unavailableTitle");
 		// A job edit made from an outdated copy of the job; nothing was saved.
 		case "job_definition_changed": return t("ui.protect.jobDefinitionChanged");
-		// Creating, editing or bulk editing a single-file job with exclusion or
-		// skip-folder options. The page sends them empty for a source it knows
+		// Creating, editing or bulk editing a single-file job with exclusion,
+		// skip-folder or cloud-only options. The page sends them empty for a source it knows
 		// is a file, so this comes back only when it didn't know yet (a typed
 		// path whose kind lookup hadn't answered, or a job list read before an
 		// adopted job's kind settled); nothing was saved.
 		case "file_source_options_unavailable": return t("ui.protect.singleFileFiltersUnavailable");
+		// Creating a job, adding a vault to a job, Update job source and enabling
+		// a job again, when the source folder is itself a link the job's engines
+		// can't back up: a symbolic link for a Restic vault, a Windows junction or
+		// a drive mounted in a folder for any vault. Nothing was saved.
+		case "restic_linked_source": return t("ui.protect.resticLinkedSource");
+		case "junction_source": return t("ui.protect.junctionSource");
 		// Creating, copying, editing or bulk editing a job with a retired flag
 		// in Advanced options; nothing was saved.
 		case "retired_backup_option": return retiredBackupOptionMessage(body);
@@ -493,6 +514,10 @@ export interface ExistingVaultStorageInput {
 	options: Record<string, string>;
 	rcloneAuthSessionId?: string;
 	profile_uuid?: string;
+	// The saved vault that Reconnect was opened for. When the vault's recovery
+	// profile can't be read, this is the only way the server can tell which of
+	// this computer's vaults a new recovery profile would be for.
+	reconnectRepositoryId?: string;
 }
 
 export interface RepositoryReconnectFields extends ExistingVaultStorageInput {
@@ -832,6 +857,13 @@ export interface MetadataPreparationStatus {
 export const prepareMetadata = (repositoryId: string, action: "access" | "retry" | "force") =>
 	post<MetadataPreparationStatus>(`/api/metadata/prepare?id=${encodeURIComponent(repositoryId)}`, { action });
 
+// "Delete cache and reindex" for one vault. "usable" means the cache opened
+// and passed its check, so nothing was deleted. Nothing is deleted either
+// when it is refused with metadata_cache_reset_busy,
+// metadata_cache_delete_failed or metadata_cache_blocked.
+export const resetMetadataCache = (repositoryId: string) =>
+	post<{ result: "deleted" | "usable" }>(`/api/metadata/cache/reset?id=${encodeURIComponent(repositoryId)}`);
+
 export const getMetadataStatus = (repositoryId: string, signal?: AbortSignal) =>
 	request<MetadataPreparationStatus>(`/api/metadata/status?id=${encodeURIComponent(repositoryId)}`, { signal });
 
@@ -876,6 +908,8 @@ export const getFileHistory = (
         { signal }
     );
 
+// targetPath is the one destination for all items. For one destination per item
+// it is empty and every item has its own targetPath instead.
 export const restoreSelection = (input: {
     repositoryId: string;
     targetPath: string;
@@ -883,9 +917,49 @@ export const restoreSelection = (input: {
 		snapshotId: string;
 		path: string;
 		nativeRootId: string;
+		targetPath?: string;
 	}>;
     conflictMode: string;
 }) => post<TrackedOperationStart>("/api/restore-selection", input);
+
+/* ------------------------------------------------------------------ */
+/* Comparing two backups                                               */
+/* ------------------------------------------------------------------ */
+
+// What one backup holds at a path. modified is in Unix seconds and missing
+// when unknown; mode is only sent when the permissions changed; file marks a
+// regular file, the only kind that can be restored or downloaded by itself.
+export interface BackupComparisonSide {
+	size?: string;
+	modified?: number;
+	mode?: string;
+	isDir?: boolean;
+	file?: boolean;
+}
+
+// One thing that differs. A side that doesn't have the path is missing. The
+// path is empty for a source that is itself a file.
+export interface BackupComparisonRow {
+	path: string;
+	change: "added" | "removed" | "changed" | "date" | "permissions" | "dateAndPermissions";
+	older?: BackupComparisonSide;
+	newer?: BackupComparisonSide;
+}
+
+// Identifies this open page to the backend, which ends the page's earlier
+// comparison before it starts the next one. crypto.randomUUID is missing on a
+// page that isn't served over HTTPS or from this computer.
+const comparisonPageId = Array.from(crypto.getRandomValues(new Uint32Array(4)), (value) => value.toString(16)).join("-");
+
+// The comparison runs inside the request, for as long as the engine needs, and
+// holds the vault meanwhile. Aborting the request ends it.
+export const compareSnapshots = (input: { repositoryId: string; olderSnapshotId: string; newerSnapshotId: string }, signal: AbortSignal) =>
+	request<{ changes: BackupComparisonRow[] }>("/api/snapshots/compare", {
+		method: "POST",
+		headers: { "Content-Type": "application/json" },
+		body: JSON.stringify({ ...input, pageId: comparisonPageId }),
+		signal,
+	});
 
 /* ------------------------------------------------------------------ */
 /* Single-file download                                                */
@@ -967,6 +1041,7 @@ export interface JobInput {
 	skipNoBackupFolders: boolean;
 	skipCacheDirFolders: boolean;
 	skipMarkerFileName: string;
+	skipCloudOnlyFiles: boolean;
 	tag: string;
 	beforeScriptPath: string;
 	beforeScriptMustSucceed: boolean;

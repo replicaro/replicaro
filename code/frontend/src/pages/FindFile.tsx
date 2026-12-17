@@ -1,5 +1,5 @@
 import { formatDisplayDate, formatDisplayDateTime, getEffectiveLocale, isRightToLeft, renderMessage, t } from "../i18n";
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { CSSProperties, KeyboardEvent, ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useNavigate, useParams } from "react-router-dom";
@@ -13,8 +13,10 @@ import { originalLocations, snapshotSourcePaths } from "../originalLocation";
 import { displayPath } from "../nativePathDisplay";
 import { ltrIsolate } from "../services/rcloneRemote";
 import { MetadataIndexNotice } from "../components/MetadataIndexNotice";
+import { MetadataCacheNotice } from "../components/MetadataCacheNotice";
+import { metadataCacheProblemOf, useMetadataCacheProblem } from "../components/metadataCacheProblem";
 import { MultilineSelect } from "../components/MultilineSelect";
-import { EmptyState, Icon, Loading, Modal, parseTime, Tooltip, useToast } from "../components/ui";
+import { EmptyState, Icon, Loading, Modal, parseTime, RestoredToLine, Tooltip, useToast } from "../components/ui";
 import {
 	APIError,
 	browseFiles,
@@ -22,6 +24,7 @@ import {
 	getJobs,
 	getMetadataStatus,
     getEngines,
+	getPlatform,
     getRepositories,
     listSnapshots,
 	prepareMetadata,
@@ -30,6 +33,7 @@ import {
 } from "../services/api";
 import type { MetadataPreparationStatus } from "../services/api";
 import { defaultConflictMode, restorableContainingFolder, RESTORE_SELECTION_NAME_INVALID, restoreCapability, restoreConflictModeLabel } from "../restoreCapabilities";
+import { restoreNames, selectedItemRestoredTo, type RestoredTo } from "../restoreNames";
 import type { BackupJob, EngineDescriptor, FileBrowseEntry, FileHistoryVersion, FileSearchResult, FileVersion, MetadataIndexState, Repository, Snapshot } from "../types";
 
 // The three tabs of the "Restore selected" panel, in their order: a version of
@@ -41,6 +45,10 @@ import type { BackupJob, EngineDescriptor, FileBrowseEntry, FileHistoryVersion, 
 // one-time prompt are product decisions; don't change them casually.
 type RestoreMode = "version" | "single" | "individual";
 const restoreModes: RestoreMode[] = ["version", "single", "individual"];
+// Where several selected items go: all into one destination, or each into a
+// destination of its own. One item has no choice to make.
+type DestinationMode = "one" | "each";
+const destinationModes: DestinationMode[] = ["one", "each"];
 type HistoryMap = Record<string, FileVersion[]>;
 type FileVersionListMap = Record<string, FileHistoryVersion[]>;
 type VersionMap = Record<string, string>;
@@ -49,15 +57,20 @@ type BrowseItemsMap = Record<string, FileBrowseEntry[]>;
 type BrowsePageMap = Record<string, PageState>;
 type BrowseErrorMap = Record<string, string>;
 type SearchCommand = { sequence: number; query: string };
-type VaultViewStatus = { indexBlocked: boolean; searching: boolean; forcingMetadata: boolean };
-type ReviewedRestoreItem = { snapshotId: string; path: string; nativeRootId: string };
+type VaultViewStatus = { indexBlocked: boolean; searching: boolean; forcingMetadata: boolean; cacheProblem: boolean };
+// targetPath is set on every item with one destination per item, and on none
+// with one destination for all of them. source is the item's File History
+// source; it tells items with the same path apart. name and isDir are what
+// restoreNames needs to know about the item. Those three are not sent.
+type ReviewedRestoreItem = { snapshotId: string; path: string; nativeRootId: string; targetPath?: string; source: string; name: string; isDir: boolean };
 type ReviewedRestore = {
 	repositoryId: string;
 	targetPath: string;
 	items: ReviewedRestoreItem[];
 	conflictMode: string;
 	mode: RestoreMode;
-	rows: Array<{ key: string; path: string; isDir: boolean; timestamp: string }>;
+	// path is the item's full original path, and restoredTo where it ends up.
+	rows: Array<{ key: string; path: string; isDir: boolean; timestamp: string; restoredTo: RestoredTo }>;
 };
 
 // File History is one current-profile catalog. Managed and visible unmanaged
@@ -66,6 +79,13 @@ const emptyPageState = (): PageState => ({ hasMore: false, nextOffset: 0, loadin
 const browseRootKey = "\u0000browse-root";
 const allVaultsValue = "__all_vaults__";
 const SNAPSHOT_HISTORY_TOOLTIP = () => t("ui.snapshotHistory.refreshHelp");
+
+// Where each item of one request ends up: into its destination under the name
+// restoreNames gives it, or, for a folder without one, as its contents.
+function itemsRestoredTo(engine: string, serverOS: string, targetPath: string, items: ReviewedRestoreItem[]): RestoredTo[] {
+	const { names } = restoreNames(engine, serverOS, items);
+	return items.map((item, index) => selectedItemRestoredTo(item.targetPath ?? targetPath, names[index], serverOS));
+}
 
 // refusedFileSourceVersion reports whether the refused item must be a version
 // of a single-file source. Such an item is sent with the empty path, so its
@@ -83,31 +103,38 @@ function refusedFileSourceVersion(items: ReviewedRestoreItem[]) {
 
 // containingFolderRestoreItems replaces each item whose name the backend
 // refused with its nearest clean folder from the same snapshot, and drops
-// items that folder now contains. folders lists the replacement folders so the
-// review can show what the action restores. It returns null when an item has
+// items that folder now contains. folders lists the replacement folders by
+// their index in items, so the review can show what the action restores and
+// where to. It returns null when an item has
 // no such folder, or when nothing would change. It also returns null when the
 // folder would contain an item chosen from another snapshot: dropping that
 // item would restore the folder's snapshot in place of the version the user
-// chose for it, so no action is offered.
+// chose for it, so no action is offered. The same goes for an item with a
+// destination of its own that the folder would not restore to. The same folder
+// path in another source is another folder, so it contains nothing of this one.
 //
 // Names with U+FFFD are refused on every backend. When the refused request has
 // none, the refusal came from a Windows backend and a backslash, so those items
 // are replaced instead, as the Restore page does for its single item.
-function containingFolderRestoreItems(items: ReviewedRestoreItem[]): { items: ReviewedRestoreItem[]; folders: string[] } | null {
+function containingFolderRestoreItems(items: ReviewedRestoreItem[]): { items: ReviewedRestoreItem[]; folders: number[] } | null {
 	const refusedChar = items.some((item) => item.path.includes("\uFFFD")) ? "\uFFFD" : "\\";
-	const replaced = items.map((item) => item.path.includes(refusedChar) ? { ...item, path: restorableContainingFolder(item.path) } : item);
+	const replaced = items.map((item) => {
+		if (!item.path.includes(refusedChar)) return item;
+		const path = restorableContainingFolder(item.path);
+		return { ...item, path, name: path.slice(path.lastIndexOf("/") + 1), isDir: true };
+	});
 	if (replaced.some((item) => item.path === "") || replaced.every((item, index) => item === items[index])) return null;
 	const kept: ReviewedRestoreItem[] = [];
-	const folders: string[] = [];
+	const folders: number[] = [];
 	for (const [index, item] of replaced.entries()) {
-		const covering = replaced.find((other, otherIndex) => otherIndex !== index &&
+		const covering = replaced.find((other, otherIndex) => otherIndex !== index && other.source === item.source &&
 			(other.path === item.path ? otherIndex < index : item.path.startsWith(`${other.path}/`)));
 		if (!covering) {
+			if (item !== items[index]) folders.push(kept.length);
 			kept.push(item);
-			if (item !== items[index]) folders.push(item.path);
 			continue;
 		}
-		if (covering.snapshotId !== item.snapshotId || covering.nativeRootId !== item.nativeRootId) return null;
+		if (covering.snapshotId !== item.snapshotId || covering.nativeRootId !== item.nativeRootId || covering.targetPath !== item.targetPath) return null;
 	}
 	return { items: kept, folders };
 }
@@ -133,7 +160,7 @@ function canonicalSelectionPath(result: FileSearchResult) {
 // A single-file source comes back as a file at the empty path: the source
 // itself. It restores to <destination>/<name>, like a selected file at the top
 // of a folder source, so its name stands in for its path wherever a path is
-// shown or compared for the restore. The request still sends the empty path.
+// shown for the restore. The request still sends the empty path.
 function isFileSourceResult(result: FileSearchResult) {
 	return result.path === "" && !result.isDir;
 }
@@ -142,41 +169,39 @@ function shownResultPath(result: FileSearchResult) {
 	return isFileSourceResult(result) ? result.name : result.path;
 }
 
-// The name the restore request's duplicate check uses for a version of a
-// single-file source: the last element of the root the engine recorded for
-// that snapshot (FileVersion.source). With Restic that is the name the file
-// restores under. A Kopia version backed up through "Update job source" from
-// a differently named file records the job's source but restores under its
-// root entry's name, which is not in the cache (Kopia reads it again at
-// restore), so neither this page nor the check can use it; Kopia's numbering
-// keeps two items from landing on one name. A root that starts with "/" is a
-// POSIX path, where a backslash is an ordinary character in a name, so only
-// "/" separates; any other root is a Windows drive or UNC path, where either
-// slash does.
+// The name a version of a single-file source restores under: the last element
+// of the root the engine recorded for that snapshot (FileVersion.source). With
+// Restic that is the file's own name. With Kopia it is the name of the job's
+// source, also for a version backed up through "Update job source" from a
+// differently named file: the backend passes this recorded name to Kopia and
+// doesn't use the one in the backup's root entry. This page shows the name
+// before the restore and relies on that. A root that starts with "/" is a POSIX
+// path, where a backslash is an ordinary character in a name, so only "/"
+// separates; any other root is a Windows drive or UNC path, where either slash
+// does.
 //
 // This must give the same name as database.MetadataFileRootName in the
-// backend, which the duplicate check uses. Change both together.
+// backend. Change both together.
 function recordedFileRootName(root: string) {
 	const separator = root.startsWith("/") ? root.lastIndexOf("/") : Math.max(root.lastIndexOf("/"), root.lastIndexOf("\\"));
 	return root.slice(separator + 1);
 }
 
-// The path an item is checked at for duplicates and nesting: where it lands
-// under the destination, apart from the Kopia case below. Two single-file
-// sources with the same name would land on the same file, and one named
-// "docs" next to a selected docs/a.txt would be nested, exactly like folder
-// items with those paths.
-//
-// A single-file source counts under the name recorded for the chosen version,
-// which is what the backend compares (see recordedFileRootName for the Kopia
-// version that lands under another name). It can differ from the search
-// result's name when the job was backed up through "Update job source" with a
-// file of another name (a rename, or only a change of case), so don't use
-// result.name once a version is chosen. Before that the result's name stands
-// in.
-function restoreLandingPath(result: FileSearchResult, version: FileVersion | undefined) {
-	if (!isFileSourceResult(result)) return canonicalSelectionPath(result);
-	return version ? recordedFileRootName(version.source) : result.name;
+// An item's own name, which restoreNames works from. The name recorded for the
+// chosen version of a single-file source can differ from the search result's
+// when the job was backed up through "Update job source" with a file of another
+// name (a rename, or only a change of case), so don't use result.name once a
+// version is chosen. Before that the result's name stands in.
+function restoreItemName(result: FileSearchResult, version: FileVersion | undefined) {
+	if (isFileSourceResult(result)) return version ? recordedFileRootName(version.source) : result.name;
+	const path = canonicalSelectionPath(result);
+	return path.slice(path.lastIndexOf("/") + 1);
+}
+
+// An item's full original path, for the messages that have to tell two items
+// with the same name apart.
+function fullOriginalPath(result: FileSearchResult, version: FileVersion | undefined) {
+	return displayPath(isFileSourceResult(result) ? version?.source ?? result.source : displayFullFilePath(result.source, result.path));
 }
 
 function selectionSourceIdentity(result: FileSearchResult) {
@@ -190,20 +215,11 @@ function isSelectionDescendant(result: FileSearchResult, ancestor: FileSearchRes
 	return resultPath.startsWith(`${ancestorPath}/`);
 }
 
-function selectionConflict(results: FileSearchResult[], versionOf: (result: FileSearchResult) => FileVersion | undefined) {
-	for (let left = 0; left < results.length; left++) {
-		const leftPath = restoreLandingPath(results[left], versionOf(results[left]));
-		for (let right = left + 1; right < results.length; right++) {
-			const rightPath = restoreLandingPath(results[right], versionOf(results[right]));
-			if (leftPath === rightPath) return t("ui.findFile.sameRestorePathConflict");
-			if (leftPath.startsWith(`${rightPath}/`) || rightPath.startsWith(`${leftPath}/`)) {
-				return t("ui.findFile.nestedRestorePathConflict");
-			}
-		}
-	}
-	return "";
-}
-
+// Overlapping items of one source can't be selected together: they would
+// restore the same files twice, possibly from two backups, and the backend
+// refuses them. toggleResult drops the item already selected when an
+// overlapping one is picked. Items of different sources may have equal or
+// nested paths; restoreNames keeps those apart in the destination.
 function resultsOverlap(left: FileSearchResult, right: FileSearchResult) {
 	if (selectionSourceIdentity(left) !== selectionSourceIdentity(right)) return false;
 	const leftPath = canonicalSelectionPath(left);
@@ -460,45 +476,77 @@ function restoreModeLabel(mode: RestoreMode) {
 	return t("ui.findFile.eachItemBackupDateTab");
 }
 
-// The restore panel is rendered twice (beside the search results and beside
-// the browse tree), so the tab and panel ids come from each copy's own useId.
-function RestoreModeTabs({ mode, onChange, children }: { mode: RestoreMode; onChange: (mode: RestoreMode) => void; children: ReactNode }) {
-	const id = useId();
-	const tabs = useRef<Array<HTMLButtonElement | null>>([]);
+function destinationModeLabel(mode: DestinationMode) {
+	return mode === "one" ? t("ui.findFile.oneDestinationForAll") : t("ui.findFile.oneDestinationPerItem");
+}
+
+// A row of options of which one is chosen, with the arrow keys moving between
+// them. As tabs (panelId given) the row switches the panel below it; without
+// one it is a group of radio buttons.
+function OptionRow<T extends string>({ id, label, options, value, onChange, optionLabel, panelId }: {
+	id: string;
+	label: string;
+	options: T[];
+	value: T;
+	onChange: (value: T) => void;
+	optionLabel: (value: T) => string;
+	panelId?: string;
+}) {
+	const buttons = useRef<Array<HTMLButtonElement | null>>([]);
+	const tabs = panelId !== undefined;
 	const keyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
-		// The tabs run right to left in a right-to-left language, so the arrow
-		// keys swap to keep moving in the direction they point.
+		// The options run right to left in a right-to-left language, so the
+		// arrow keys swap to keep moving in the direction they point.
 		const forward = isRightToLeft() ? "ArrowLeft" : "ArrowRight";
 		const backward = isRightToLeft() ? "ArrowRight" : "ArrowLeft";
-		const last = restoreModes.length - 1;
-		const target = event.key === forward ? (index === last ? 0 : index + 1)
-			: event.key === backward ? (index === 0 ? last : index - 1)
+		const last = options.length - 1;
+		const target = event.key === forward || !tabs && event.key === "ArrowDown" ? (index === last ? 0 : index + 1)
+			: event.key === backward || !tabs && event.key === "ArrowUp" ? (index === 0 ? last : index - 1)
 			: event.key === "Home" ? 0
 			: event.key === "End" ? last
 			: -1;
 		if (target < 0) return;
 		event.preventDefault();
-		onChange(restoreModes[target]);
-		tabs.current[target]?.focus();
+		onChange(options[target]);
+		buttons.current[target]?.focus();
 	};
+	return <div className="find-mode-tabs" role={tabs ? "tablist" : "radiogroup"} aria-label={label}>
+		{options.map((item, index) => <button
+			key={item}
+			ref={(element) => { buttons.current[index] = element; }}
+			type="button"
+			role={tabs ? "tab" : "radio"}
+			id={`${id}-${item}-tab`}
+			aria-selected={tabs ? value === item : undefined}
+			aria-checked={tabs ? undefined : value === item}
+			aria-controls={panelId}
+			tabIndex={value === item ? 0 : -1}
+			className={value === item ? "active" : ""}
+			onClick={() => onChange(item)}
+			onKeyDown={(event) => keyDown(event, index)}
+		>{optionLabel(item)}</button>)}
+	</div>;
+}
+
+// The restore panel is rendered twice (beside the search results and beside
+// the browse tree), so the tab and panel ids come from each copy's own useId.
+function RestoreModeTabs({ mode, onChange, children }: { mode: RestoreMode; onChange: (mode: RestoreMode) => void; children: ReactNode }) {
+	const id = useId();
 	return <>
-		<div className="find-mode-tabs" role="tablist" aria-label={t("ui.findFile.restoreModeTabs")}>
-			{restoreModes.map((item, index) => <button
-				key={item}
-				ref={(element) => { tabs.current[index] = element; }}
-				type="button"
-				role="tab"
-				id={`${id}-${item}-tab`}
-				aria-selected={mode === item}
-				aria-controls={`${id}-panel`}
-				tabIndex={mode === item ? 0 : -1}
-				className={mode === item ? "active" : ""}
-				onClick={() => onChange(item)}
-				onKeyDown={(event) => keyDown(event, index)}
-			>{restoreModeLabel(item)}</button>)}
-		</div>
+		<OptionRow id={id} label={t("ui.findFile.restoreModeTabs")} options={restoreModes} value={mode} onChange={onChange} optionLabel={restoreModeLabel} panelId={`${id}-panel`} />
 		<div role="tabpanel" id={`${id}-panel`} aria-labelledby={`${id}-${mode}-tab`} className="find-mode-panel">{children}</div>
 	</>;
+}
+
+// "Restore to" is a radio group, not tabs: it changes the fields among and
+// below the selected items instead of showing a panel of its own.
+function DestinationModeSwitch({ mode, onChange }: { mode: DestinationMode; onChange: (mode: DestinationMode) => void }) {
+	const id = useId();
+	const label = t("ui.pages.restore.restore.to");
+	return <div className="field find-destination-switch">
+		<span aria-hidden="true">{label}</span>
+		<OptionRow id={id} label={label} options={destinationModes} value={mode} onChange={onChange} optionLabel={destinationModeLabel} />
+	</div>;
 }
 
 // The computer of one backup shared by several items, when every item's
@@ -533,6 +581,9 @@ function FindFilePage({ repoId }: { repoId: string }) {
 	const toast = useToast();
 	const [repos, setRepos] = useState<Repository[] | null>(null);
 	const [engines, setEngines] = useState<EngineDescriptor[]>([]);
+	// The system Replicaro runs on, which decides how names compare in a
+	// restore destination (see restoreNames.ts).
+	const [serverOS, setServerOS] = useState("");
 	// Job names and current sources label job-owned File History sources. A
 	// failed load leaves every source shown by its recorded path.
 	const [jobs, setJobs] = useState<BackupJob[] | null>(null);
@@ -550,18 +601,18 @@ function FindFilePage({ repoId }: { repoId: string }) {
 	useEffect(() => {
 		let active = true;
 		getJobs().then((nextJobs) => { if (active) setJobs(nextJobs); }).catch(() => undefined);
-		Promise.all([getRepositories(), getEngines()])
-			.then(([nextRepos, engineResponse]) => {
+		Promise.all([getRepositories(), getEngines(), getPlatform()])
+			.then(([nextRepos, engineResponse, platform]) => {
 				if (!active) return;
 				setRepos(nextRepos);
 				setEngines(engineResponse.engines);
+				setServerOS(platform.os);
 				const routeRepo = nextRepos.find((repo) => repo.id === repoId);
 				setSelected(routeRepo?.id ?? "");
 			})
 			.catch((reason: Error) => {
-				if (!active) return;
-				setRepos([]);
-				setError(reason.message);
+				// repos stays null: an empty list would say "No vaults yet".
+				if (active) setError(reason.message);
 			});
 		return () => { active = false; };
 	}, [repoId]);
@@ -585,7 +636,8 @@ function FindFilePage({ repoId }: { repoId: string }) {
 	const reportVaultStatus = useCallback((repositoryId: string, status: VaultViewStatus) => {
 		setVaultStatuses((current) => {
 			const previous = current[repositoryId];
-			if (previous?.indexBlocked === status.indexBlocked && previous.searching === status.searching && previous.forcingMetadata === status.forcingMetadata) return current;
+			if (previous?.indexBlocked === status.indexBlocked && previous.searching === status.searching && previous.forcingMetadata === status.forcingMetadata &&
+				previous.cacheProblem === status.cacheProblem) return current;
 			return { ...current, [repositoryId]: status };
 		});
 	}, []);
@@ -607,7 +659,9 @@ function FindFilePage({ repoId }: { repoId: string }) {
 				<p className="page-desc">{t("ui.pages.findfile.view.file.and.folder.history.across.a.whole.vault.then.restore.selecte")}</p>
 			</header>
 
-			{repos === null ? (
+			{repos === null && error ? (
+				<div className="inline-error" role="alert">{error}</div>
+			) : repos === null ? (
 				<div className="inline-notice" role="status"><span className="spinner" /> {t("ui.pages.findfile.loading.vaults")}</div>
 			) : repos.length === 0 ? (
 				<EmptyState icon="vault" title={t("ui.pages.findfile.no.vaults.yet")}><p>{renderMessage("ui.fileHistory.addVaultBeforeSearch", { link: <a href="/protect">{t("ui.pages.findfile.add.a.vault")}</a> })}</p></EmptyState>
@@ -616,7 +670,7 @@ function FindFilePage({ repoId }: { repoId: string }) {
 					<section className="find-history-section find-search-section" aria-labelledby="search-vault-heading">
 						<div className="section-heading find-search-heading"><div><h2 id="search-vault-heading">{t("ui.pages.findfile.search.vault")}</h2></div></div>
 						<div className="find-file-toolbar">
-							<div className="field find-vault"><span>{t("ui.pages.findfile.vault")}</span>{vaultSelect}{selected && selected !== allVaultsValue && <Tooltip content={SNAPSHOT_HISTORY_TOOLTIP()}><button className="metadata-force-link" aria-label={t("ui.pages.findfile.refresh.snapshot.history")} disabled={selectedStatus?.forcingMetadata} onClick={() => setForceRefreshSequence((value) => value + 1)}>{selectedStatus?.forcingMetadata && <span className="spinner" />}{t("ui.pages.findfile.refresh.snapshot.history")}</button></Tooltip>}</div>
+							<div className="field find-vault"><span>{t("ui.pages.findfile.vault")}</span>{vaultSelect}{selected && selected !== allVaultsValue && <Tooltip content={SNAPSHOT_HISTORY_TOOLTIP()}><button className="metadata-force-link" aria-label={t("ui.pages.findfile.refresh.snapshot.history")} disabled={selectedStatus?.forcingMetadata || selectedStatus?.cacheProblem} onClick={() => setForceRefreshSequence((value) => value + 1)}>{selectedStatus?.forcingMetadata && <span className="spinner" />}{t("ui.pages.findfile.refresh.snapshot.history")}</button></Tooltip>}</div>
 							<label className="field find-search"><span>{t("ui.pages.findfile.file.or.folder.name")}</span><div className="find-search-input"><input ref={searchInput} value={query} placeholder={selected ? t("ui.fileHistory.searchPlaceholder") : t("ui.fileHistory.selectVaultPlaceholder")} disabled={searchDisabled} onChange={(event) => setQuery(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") submitSearch(); }} /><button className="btn primary" onClick={submitSearch} disabled={searchDisabled || searchBusy}>{searchBusy ? <span className="spinner" /> : <Icon name="history" size={14} />}{t("ui.pages.findfile.search")}</button></div><small>{t("ui.pages.findfile.use.for.any.characters.or.for.one.character")}</small></label>
 						</div>
 						{error && <div className="inline-error">{error}</div>}
@@ -629,6 +683,7 @@ function FindFilePage({ repoId }: { repoId: string }) {
 						key={repository.id}
 						repository={repository}
 						engines={engines}
+						serverOS={serverOS}
 						jobs={jobs}
 						query={query}
 						searchCommand={searchCommand}
@@ -641,6 +696,7 @@ function FindFilePage({ repoId }: { repoId: string }) {
 						key={selected}
 						repository={repos.find((repository) => repository.id === selected)!}
 						engines={engines}
+						serverOS={serverOS}
 						jobs={jobs}
 						query={query}
 						searchCommand={searchCommand}
@@ -665,6 +721,7 @@ function PortalSurface({ target, children }: { target?: Element; children: React
 function VaultFileHistory({
 	repository,
 	engines,
+	serverOS,
 	jobs,
 	query,
 	searchCommand,
@@ -677,6 +734,7 @@ function VaultFileHistory({
 }: {
 	repository: Repository;
 	engines: EngineDescriptor[];
+	serverOS: string;
 	jobs: BackupJob[] | null;
 	query: string;
 	searchCommand?: SearchCommand | null;
@@ -705,7 +763,15 @@ function VaultFileHistory({
 	const [chosenFileVersions, setChosenFileVersions] = useState<VersionMap>({});
     const [mode, setMode] = useState<RestoreMode>("version");
     const [singleSnapshot, setSingleSnapshot] = useState("");
+	// targetPath is the one destination for all items; itemTargets holds the
+	// destinations of "One destination per item" by item. Each mode keeps its
+	// own, so switching back and forth loses nothing that was entered. The mode
+	// switch is only shown for several items, but the mode stays when items are
+	// removed until one is left: that item keeps the destination chosen for it
+	// instead of falling back to an older one for all items.
     const [targetPath, setTargetPath] = useState("");
+	const [destinationMode, setDestinationMode] = useState<DestinationMode>("one");
+	const [itemTargets, setItemTargets] = useState<Record<string, string>>({});
     const [searching, setSearching] = useState(false);
 	const [restoring, setRestoring] = useState(false);
     const [reviewedRestore, setReviewedRestore] = useState<ReviewedRestore | null>(null);
@@ -715,6 +781,9 @@ function VaultFileHistory({
 	const [nameRefusal, setNameRefusal] = useState<{ offer: ReturnType<typeof containingFolderRestoreItems>; fileSource: boolean } | null>(null);
     const [error, setError] = useState("");
     const [indexing, setIndexing] = useState(false);
+	// The last load of this vault ended in an error, so there is nothing to
+	// browse and nothing is being indexed.
+	const [loadFailed, setLoadFailed] = useState(false);
 	const [indexState, setIndexState] = useState<MetadataIndexState | null>(null);
 	const [metadataPaused, setMetadataPaused] = useState(false);
 	const [metadataStage, setMetadataStage] = useState<MetadataPreparationStatus["stage"]>("");
@@ -743,6 +812,13 @@ function VaultFileHistory({
 	const restoreSubmissionGeneration = useRef(0);
 	const restoreSubmissionOwner = useRef<{ session: number; generation: number } | null>(null);
 	const preparationAction = useRef<"access" | "retry" | "force">("access");
+	// The vault's File History cache can't be used (see MetadataCacheNotice).
+	// cacheRetry marks the preparation started by the notice's Retry, which
+	// is the only one that counts towards offering the delete.
+	const cache = useMetadataCacheProblem(repository.id);
+	const { failed: cacheFailed, answered: cacheAnswered, loaded: cacheLoaded } = cache;
+	const cacheRetry = useRef(false);
+	const [cacheRetrying, setCacheRetrying] = useState(false);
 	const preparationRun = useRef(0);
 	const preparationScheduledOrActive = useRef(false);
 	const pendingDirtyGeneration = useRef(0);
@@ -782,6 +858,8 @@ function VaultFileHistory({
 		preparationScheduledOrActive.current = true;
 		const vaultGeneration = generation.current;
 		const action = preparationAction.current;
+		const fromCacheRetry = cacheRetry.current;
+		cacheRetry.current = false;
 		let dirtyGenerationCoveredByRun = pendingDirtyGeneration.current;
 		preparationAction.current = "access";
 		setIndexing(true);
@@ -793,6 +871,22 @@ function VaultFileHistory({
 		// generation) replaces the catalog and drops search results just below,
 		// so an older message would otherwise sit above a list that loaded fine.
 		// If this load fails too, its catch sets its own message.
+		//
+		// Requests made from the old catalog end here too. A search still
+		// running would put results of the old catalog, or its error, above the
+		// new one, and a folder that failed to open or was open before would
+		// show an old message or an empty level in a tree that starts over.
+		searchGeneration.current++;
+		searchRequest.current?.abort();
+		searchRequest.current = null;
+		setSearching(false);
+		for (const requests of [historyRequests.current, browseRequests.current]) {
+			requests.forEach((request) => request.abort());
+			requests.clear();
+		}
+		setBrowseErrors({});
+		setExpandedBrowseKeys([]);
+		setLoadFailed(false);
 		setError("");
 		setResults(null);
 		setMatchesVisible(false);
@@ -812,6 +906,10 @@ function VaultFileHistory({
 				while (!controller.signal.aborted) {
 					while (!controller.signal.aborted) {
 						if (generation.current !== vaultGeneration) return;
+						// This answer came from the cache, so it can be read. Its
+						// notice goes now, not when indexing ends, or it would hide
+						// the progress.
+						cacheAnswered(selected);
 						setIndexState(status.index);
 						setIndexing(status.running || status.pending);
 						setMetadataPaused(Boolean(status.paused));
@@ -893,12 +991,20 @@ function VaultFileHistory({
 					catalogAccepted = true;
 					break;
 				}
+				if (!controller.signal.aborted && generation.current === vaultGeneration) cacheLoaded(selected);
 				if (action === "force") {
 					const succeeded = !status.index.repositoryFailed && status.index.complete && catalogAccepted;
 					toast(succeeded ? "ok" : "error", succeeded ? t("ui.restore.snapshotHistoryRefreshed") : t("ui.restore.backupDataRefreshFailed"));
 				}
 			} catch (reason) {
-				if (!controller.signal.aborted && generation.current === vaultGeneration) setError((reason as Error).message);
+				if (!controller.signal.aborted && generation.current === vaultGeneration) {
+					const problem = metadataCacheProblemOf(reason);
+					if (problem) cacheFailed(selected, problem, fromCacheRetry);
+					else {
+						setLoadFailed(true);
+						setError((reason as Error).message);
+					}
+				}
 			} finally {
 				if (preparationRun.current === run) preparationScheduledOrActive.current = false;
 				if (!controller.signal.aborted && generation.current === vaultGeneration) {
@@ -906,11 +1012,12 @@ function VaultFileHistory({
 					setMetadataPaused(false);
 					setRetryingIndex(false);
 					setForcingMetadata(false);
+					setCacheRetrying(false);
 				}
 			}
 		})();
 		return () => controller.abort();
-	}, [acceptCatalogResponse, preparationSequence, selected, toast]);
+	}, [acceptCatalogResponse, cacheAnswered, cacheFailed, cacheLoaded, preparationSequence, selected, toast]);
 
 	useEffect(() => () => {
 		generation.current++;
@@ -932,10 +1039,14 @@ function VaultFileHistory({
 	// jobSourceDisplay.ts). Paths, selections, and restore requests still use
 	// the source and native roots returned by the backend.
 	const sourceJob = (source: string) => fileHistorySourceJob(source, repository.id, jobs);
-	const indexBlocked = Boolean(selected) && (indexing || indexState === null || !indexState.complete);
+	const indexBlocked = Boolean(selected) && (cache.problem !== null || indexing || indexState === null || !indexState.complete);
+	// Nothing is being indexed after a load that failed, whether the request
+	// itself failed or the backend couldn't read the vault's backup history.
+	const historyLoadFailed = loadFailed || (!indexing && indexBlocked && Boolean(indexState?.repositoryFailed));
+	const cacheProblem = cache.problem !== null;
 	useEffect(() => {
-		onStatusChange(repository.id, { indexBlocked, searching, forcingMetadata });
-	}, [forcingMetadata, indexBlocked, onStatusChange, repository.id, searching]);
+		onStatusChange(repository.id, { indexBlocked, searching, forcingMetadata, cacheProblem });
+	}, [cacheProblem, forcingMetadata, indexBlocked, onStatusChange, repository.id, searching]);
 
 	// The entries of each item's dropdowns, built only when the histories or
 	// version lists change (or the language, which the lines are written in),
@@ -964,9 +1075,11 @@ function VaultFileHistory({
     const effectiveSingleSnapshot = commonSnapshots.some((snapshot) => snapshot.id === singleSnapshot)
         ? singleSnapshot
         : commonSnapshots[0]?.id ?? "";
-	// Keep the reviewed filesystem route through confirmation and submission;
-	// trimming or host normalization would redirect restore writes.
-	const effectiveTargetPath = targetPath;
+	// Keep the reviewed destinations through confirmation and submission as
+	// they were entered; trimming or host normalization would redirect restore
+	// writes.
+	const destinationPerItem = destinationMode === "each";
+	const itemTarget = (result: FileSearchResult) => itemTargets[resultKey(result)] ?? "";
 	// An item has file versions once its history has loaded with a non-empty
 	// list: the backend gives none for a folder (folders stay per backup
 	// date), so this decides which dropdown an item gets in the "File version"
@@ -982,41 +1095,39 @@ function VaultFileHistory({
 		if (mode === "single") return exactSnapshotVersion(histories[key], effectiveSingleSnapshot);
 		return fileVersionForKey(histories[key], mode === "version" && hasFileVersions(key) ? chosenFileVersions[key] : chosenVersions[key]);
 	};
+	// The chosen version decides whether an item is a folder.
+	const restoresFolder = (result: FileSearchResult) => selectedVersion(result)?.isDir ?? result.isDir;
 	const restoreItems: ReviewedRestoreItem[] = selectedResults.map((result) => {
 		const version = selectedVersion(result);
-		return { snapshotId: version?.snapshotId ?? "", path: result.path, nativeRootId: version?.nativeRootId ?? "" };
+		const item = {
+			snapshotId: version?.snapshotId ?? "", path: result.path, nativeRootId: version?.nativeRootId ?? "",
+			source: selectionSourceIdentity(result), name: restoreItemName(result, version), isDir: restoresFolder(result),
+		};
+		return destinationPerItem ? { ...item, targetPath: itemTarget(result) } : item;
 	});
-	const restoreSelectionConflict = selectionConflict(selectedResults, selectedVersion);
+	const selectionNames = restoreNames(selectedRepository.engine, serverOS, restoreItems);
+	const sameNameFiles = selectionNames.conflict;
 	// The folders the destination picker's Original location row opens (see
-	// originalLocation.ts): a file's folder, a folder itself, and for a
-	// single-file source the folder that held it, each from the backup the
-	// item restores from. Items from different folders give several.
-	const restoreOriginalLocations = selectedResults.length ? originalLocations(selectedResults.map((result) => {
+	// originalLocation.ts): the ones that put the items back where they were,
+	// each from the backup the item restores from. A file's is the folder that
+	// held it. A folder's is the folder itself while its contents go straight
+	// into the destination, and the folder that held it when it gets its own
+	// subfolder there. Items from different folders give several.
+	const itemOriginalLocations = (results: FileSearchResult[], inOwnSubfolder: boolean) => originalLocations(results.map((result) => {
 		const version = selectedVersion(result);
 		const job = sourceJob(result.source);
 		const snapshot = version ? snapshots.find((candidate) => candidate.id === version.snapshotId) : undefined;
 		return {
 			root: version?.source ?? result.source,
 			path: result.path,
-			isFile: !(version?.isDir ?? result.isDir),
+			isFile: !restoresFolder(result),
+			inOwnSubfolder,
 			jobSource: job ? jobCurrentSource(job) : undefined,
 			nativeSourcePaths: snapshot ? snapshotSourcePaths(snapshot) : undefined,
 		};
-	})) : undefined;
-	// Kopia restores a selected folder's contents straight into the
-	// destination, so several items that include a folder would merge there.
-	// The backend refuses such a request; this shows the same text before
-	// review. The chosen version decides whether an item is a folder.
-	const kopiaFolderSelectionConflict = selectedRepository.engine === "kopia" && selectedResults.length > 1 &&
-		selectedResults.some((result) => selectedVersion(result)?.isDir ?? result.isDir)
-		? t("ui.restore.kopiaFolderSelection")
-		: "";
-	// Kopia can restore selected files only into a folder that already exists
-	// (the backend refuses a missing one), so the destination hint says so
-	// whenever the selection includes a file.
-	const kopiaSelectionIncludesFile = selectedRepository.engine === "kopia" &&
-		selectedResults.some((result) => !(selectedVersion(result)?.isDir ?? result.isDir));
-	const canRestore = selectedResults.length > 0 && !restoreSelectionConflict && !kopiaFolderSelectionConflict && Boolean(effectiveTargetPath) && allHistoriesLoaded &&
+	}));
+	const destinationsEntered = destinationPerItem ? selectedResults.every((result) => Boolean(itemTarget(result))) : Boolean(targetPath);
+	const canRestore = selectedResults.length > 0 && !sameNameFiles && destinationsEntered && allHistoriesLoaded &&
 		restoreItems.every((item) => Boolean(item.nativeRootId)) &&
 		(mode === "single" ? Boolean(effectiveSingleSnapshot) : selectedResults.every((result) => Boolean(selectedVersion(result))));
 	const selectedFolderAncestor = (result: FileSearchResult) => selectedResults
@@ -1050,13 +1161,27 @@ function VaultFileHistory({
 			setSearchPage({ hasMore: response.hasMore, nextOffset: response.nextOffset, loading: false, revision: response.revision });
 		} catch (reason) {
 			if ((reason as Error).name === "AbortError" || generation.current !== vaultGeneration || searchGeneration.current !== requestGeneration) return;
-			setResults([]);
+			const problem = metadataCacheProblemOf(reason);
+			if (problem) {
+				// Nothing was searched, so there is no "No matches" to show. With
+				// All Vaults the search runs again once the cache can be read.
+				setResults(null);
+				setMatchesVisible(false);
+				if (allVaults && commandSequence > 0 && handledSearchSequence.current === commandSequence) {
+					handledSearchSequence.current = commandSequence - 1;
+				}
+				cacheFailed(selected, problem);
+				return;
+			}
+			// Nothing was searched here either, so the error stands alone.
+			setResults(null);
+			setMatchesVisible(false);
 			setError((reason as Error).message);
 		} finally {
 			if (searchRequest.current === controller) searchRequest.current = null;
 			if (generation.current === vaultGeneration && searchGeneration.current === requestGeneration) setSearching(false);
 		}
-	}, [acceptCatalogResponse, allVaults, selected]);
+	}, [acceptCatalogResponse, allVaults, cacheFailed, selected]);
 
 		useEffect(() => {
 			if (query.trim() === searchedQuery) return;
@@ -1097,7 +1222,11 @@ function VaultFileHistory({
 			if (isMetadataRevisionError(reason) && generation.current === vaultGeneration && searchGeneration.current === requestGeneration && searchRequest.current === controller) {
 				searchRequest.current = null;
 				await performSearch(searchedQuery);
-			} else if ((reason as Error).name !== "AbortError" && generation.current === vaultGeneration && searchGeneration.current === requestGeneration) setError((reason as Error).message);
+			} else if ((reason as Error).name !== "AbortError" && generation.current === vaultGeneration && searchGeneration.current === requestGeneration) {
+				const problem = metadataCacheProblemOf(reason);
+				if (problem) cacheFailed(selected, problem);
+				else setError((reason as Error).message);
+			}
 		} finally {
 			if (searchRequest.current === controller) searchRequest.current = null;
 			if (generation.current === vaultGeneration && searchGeneration.current === requestGeneration) {
@@ -1175,7 +1304,9 @@ function VaultFileHistory({
 				} catch (reason) {
 					if (isMetadataRevisionError(reason) && attempts < 3) continue;
 					if ((reason as Error).name !== "AbortError" && generation.current === vaultGeneration && historyRequests.current.get(key) === controller) {
-						toast("error", (reason as Error).message);
+						const problem = metadataCacheProblemOf(reason);
+						if (problem) cacheFailed(selected, problem);
+						else toast("error", (reason as Error).message);
 					}
 					return;
 				}
@@ -1192,6 +1323,10 @@ function VaultFileHistory({
 		if (browseRequests.current.has(key) || (append && (!page?.hasMore || page.loading))) return;
 		const controller = new AbortController();
 		const vaultGeneration = generation.current;
+		// A new load of the vault empties the tree; an answer to this request
+		// that comes after that must not write into the new tree.
+		const run = preparationRun.current;
+		const isCurrent = () => generation.current === vaultGeneration && preparationRun.current === run;
 		const offset = append ? page.nextOffset : 0;
 		browseRequests.current.set(key, controller);
 		setBrowsePages((current) => ({ ...current, [key]: { ...(current[key] ?? { hasMore: false, nextOffset: 0, revision: 0 }), loading: true } }));
@@ -1204,12 +1339,12 @@ function VaultFileHistory({
 				: node
 					? await browseFiles(selected, node.path, node.source, offset, controller.signal)
 					: await browseFiles(selected, "", "", offset, controller.signal);
-			if (generation.current !== vaultGeneration || browseRequests.current.get(key) !== controller) return;
+			if (!isCurrent() || browseRequests.current.get(key) !== controller) return;
 			if (!acceptCatalogResponse(response, true)) return;
 			setBrowseItems((current) => ({ ...current, [key]: append ? appendUniqueResults(current[key] ?? [], response.items) as FileBrowseEntry[] : response.items }));
 			setBrowsePages((current) => ({ ...current, [key]: { hasMore: response.hasMore, nextOffset: response.nextOffset, loading: false, revision: response.revision } }));
 		} catch (reason) {
-			if (append && isMetadataRevisionError(reason) && generation.current === vaultGeneration && browseRequests.current.get(key) === controller) {
+			if (append && isMetadataRevisionError(reason) && isCurrent() && browseRequests.current.get(key) === controller) {
 				browseRequests.current.delete(key);
 				const resetController = new AbortController();
 				browseRequests.current.set(key, resetController);
@@ -1217,21 +1352,27 @@ function VaultFileHistory({
 					const response = node
 						? await browseFiles(selected, node.path, node.source, 0, resetController.signal)
 						: await browseFiles(selected, "", "", 0, resetController.signal);
-					if (generation.current !== vaultGeneration || browseRequests.current.get(key) !== resetController) return;
+					if (!isCurrent() || browseRequests.current.get(key) !== resetController) return;
 					if (!acceptCatalogResponse(response, true)) return;
 					setBrowseItems((current) => ({ ...current, [key]: response.items }));
 					setBrowsePages((current) => ({ ...current, [key]: { hasMore: response.hasMore, nextOffset: response.nextOffset, loading: false, revision: response.revision } }));
 				} catch (resetReason) {
-					if ((resetReason as Error).name !== "AbortError" && generation.current === vaultGeneration) setBrowseErrors((current) => ({ ...current, [key]: (resetReason as Error).message }));
+					if ((resetReason as Error).name !== "AbortError" && isCurrent()) {
+						const problem = metadataCacheProblemOf(resetReason);
+						if (problem) cacheFailed(selected, problem);
+						else setBrowseErrors((current) => ({ ...current, [key]: (resetReason as Error).message }));
+					}
 				} finally {
 					if (browseRequests.current.get(key) === resetController) browseRequests.current.delete(key);
 				}
-			} else if ((reason as Error).name !== "AbortError" && generation.current === vaultGeneration) {
-				setBrowseErrors((current) => ({ ...current, [key]: (reason as Error).message }));
+			} else if ((reason as Error).name !== "AbortError" && isCurrent()) {
+				const problem = metadataCacheProblemOf(reason);
+				if (problem) cacheFailed(selected, problem);
+				else setBrowseErrors((current) => ({ ...current, [key]: (reason as Error).message }));
 			}
 		} finally {
 			if (browseRequests.current.get(key) === controller) browseRequests.current.delete(key);
-			if (generation.current === vaultGeneration) setBrowsePages((current) => current[key] ? ({ ...current, [key]: { ...current[key], loading: false } }) : current);
+			if (isCurrent()) setBrowsePages((current) => current[key] ? ({ ...current, [key]: { ...current[key], loading: false } }) : current);
 		}
 	};
 
@@ -1251,6 +1392,28 @@ function VaultFileHistory({
 		setRetryingIndex(true);
 		setIndexing(true);
 		preparationAction.current = "retry";
+		setPreparationSequence((value) => value + 1);
+	};
+
+	// The notice's Retry runs the page's usual access preparation again.
+	const retryCache = () => {
+		if (!selected || cacheRetrying) return;
+		preparationScheduledOrActive.current = true;
+		cacheRetry.current = true;
+		setCacheRetrying(true);
+		preparationAction.current = "access";
+		setPreparationSequence((value) => value + 1);
+	};
+	const cacheReset = (result: "deleted" | "usable" | "blocked") => {
+		if (result === "blocked") {
+			cache.blocked();
+			return;
+		}
+		// The cache was deleted (indexing is queued) or found usable: load the
+		// vault again, which shows indexing progress until it is ready.
+		cache.cleared();
+		preparationScheduledOrActive.current = true;
+		preparationAction.current = "access";
 		setPreparationSequence((value) => value + 1);
 	};
 
@@ -1279,9 +1442,10 @@ function VaultFileHistory({
 		restoreSubmissionOwner.current = null;
 		setRestoring(false);
 		setNameRefusal(null);
+		const restoredTo = itemsRestoredTo(selectedRepository.engine, serverOS, targetPath, restoreItems);
 		setReviewedRestore({
 			repositoryId: selected,
-			targetPath: effectiveTargetPath,
+			targetPath: destinationPerItem ? "" : targetPath,
 			items: restoreItems.map((item) => ({ ...item })),
 			conflictMode: defaultConflictMode(selectedRepository, engines),
 			mode,
@@ -1290,9 +1454,10 @@ function VaultFileHistory({
 				const version = fileVersionForKey(histories[resultKey(result)], fileVersionKey(restoreItem));
 				return {
 					key: resultKey(result),
-					// A single-file source shows the name the duplicate check
-					// compared (recordedFileRootName).
-					path: isFileSourceResult(result) ? restoreLandingPath(result, version) : shownResultPath(result),
+					// A single-file source shows the path recorded for the
+					// version it restores from.
+					path: fullOriginalPath(result, version),
+					restoredTo: restoredTo[index],
 					isDir: version?.isDir ?? result.isDir,
 					timestamp: (mode === "single"
 						? commonSnapshots.find((item) => item.id === restoreItem.snapshotId)?.timestamp
@@ -1330,7 +1495,7 @@ function VaultFileHistory({
 			const { operationId } = await restoreSelection({
 				repositoryId: reviewed.repositoryId,
 				targetPath: reviewed.targetPath,
-				items: items.map((item) => ({ ...item })),
+				items: items.map(({ snapshotId, path, nativeRootId, targetPath }) => ({ snapshotId, path, nativeRootId, ...(targetPath === undefined ? {} : { targetPath }) })),
 				conflictMode: reviewed.conflictMode,
 			});
 			if (!ownsSubmission()) return;
@@ -1411,6 +1576,32 @@ function VaultFileHistory({
 			const options = fileVersionOptions[key] ?? [];
 			return <MultilineSelect key={key} className="find-version-row" label={itemPathLabel(result)} value={chosenFileVersions[key] ?? ""} options={options} onChange={(value) => setChosenFileVersions((current) => ({ ...current, [key]: value }))} placeholder={t("ui.pages.findfile.choose.a.version")} />;
 		};
+		const itemDestination = (result: FileSearchResult) => {
+			const item = fullOriginalPath(result, selectedVersion(result));
+			return <div className="find-item-destination" role="group" aria-label={item}>
+				<label className="field"><span>{t("ui.pages.findfile.restore.destination")}</span><DirectoryField value={itemTarget(result)} onChange={(value) => setItemTargets((current) => ({ ...current, [resultKey(result)]: value }))} placeholder={t("ui.pages.findfile.choose.a.new.or.existing.destination")} ariaLabel={t("ui.findFile.itemDestinationLabel", { item: ltrIsolate(item) })} originalLocations={itemOriginalLocations([result], false)} /></label>
+				<p className="find-destination-note">{restoresFolder(result) ? t("ui.findFile.folderContentsIntoDestination") : t("ui.findFile.fileIntoDestination")}</p>
+			</div>;
+		};
+		// What happens to the items in one shared destination. A single item goes
+		// straight into it, as with a destination of its own.
+		const onlyItem = selectedResults.length === 1 ? selectedResults[0] : undefined;
+		const sharedDestinationNote = onlyItem
+			? restoresFolder(onlyItem) ? t("ui.findFile.folderContentsIntoDestination") : t("ui.findFile.fileIntoDestination")
+			: <>
+				{selectedResults.some(restoresFolder) && <>{t("ui.findFile.foldersIntoSubfolders")}<span className="find-help">{"\u00a0"}<FloatingTooltip className="find-help-mark" role="img" content={t("ui.findFile.subfolderReason")} label={t("ui.findFile.subfolderReason")}>?</FloatingTooltip></span> </>}
+				{!selectedResults.every(restoresFolder) && t("ui.findFile.filesIntoDestination")}
+			</>;
+		const originalPath = (index: number) => <bdi key={index} dir="ltr">{fullOriginalPath(selectedResults[index], selectedVersion(selectedResults[index]))}</bdi>;
+		// With two same-named Restic files only the error is shown: nothing the
+		// other notes say happens until it is resolved.
+		const nameNotes = sameNameFiles
+			? <div className="inline-error" role="alert">{renderMessage("ui.findFile.resticSameNameFiles", { first: originalPath(sameNameFiles[0]), second: originalPath(sameNameFiles[1]), label: destinationModeLabel("each") })}</div>
+			: selectionNames.renamed.length > 0 && <div className="find-destination-note">
+				<p>{t("ui.findFile.renamedItems")}</p>
+				{/* Each line reads left to right in every language, like the paths in it. */}
+				<ul>{selectionNames.renamed.map((index) => <li key={resultKey(selectedResults[index])} dir="ltr">{originalPath(index)} → <bdi dir="ltr">{selectionNames.names[index]}</bdi></li>)}</ul>
+			</div>;
 		const restorePanel = selectedResults.length > 0 && <aside className="find-selection-panel">
 		<div className="section-heading"><div><h2>{t("ui.pages.findfile.restore.selected")}</h2><p className="section-copy">{t("ui.findFile.restoreModesHelp")}</p></div></div>
 		<RestoreModeTabs mode={mode} onChange={setMode}>
@@ -1427,6 +1618,7 @@ function VaultFileHistory({
 				: <div className="find-version-list">{selectedResults.map((result) =>
 					mode === "version" && hasFileVersions(resultKey(result)) ? fileVersionChooser(result) : backupDateChooser(result))}</div>}
 		</RestoreModeTabs>
+		{selectedResults.length > 1 && <DestinationModeSwitch mode={destinationMode} onChange={setDestinationMode} />}
 		<div className="find-selected-items"><span className="modal-section-label">{t("ui.pages.findfile.selected.items")}</span>{selectedResults.map((result) => {
 			const key = resultKey(result);
 			const version = selectedVersion(result);
@@ -1443,31 +1635,32 @@ function VaultFileHistory({
 			const downloadTarget = version?.nativeRootId
 				? { repositoryId: repository.id, snapshotId: version.snapshotId, nativeRootId: version.nativeRootId, path: result.path }
 				: null;
-			return <div className="find-selected-item" key={key}>
+			return <Fragment key={key}><div className="find-selected-item">
 				<Icon name={isDir ? "folder" : "file"} size={14} />
 				<span style={{ display: "flex", minWidth: 0, flex: "1 1 8em", flexDirection: "column", gap: 3 }}><FilePathLabel value={shownResultPath(result)} source={result.source} tooltipPath={displayFullFilePath(result.source, result.path)} withinJob={Boolean(sourceJob(result.source))} fileSource={isFileSourceResult(result)} />{isDir && <span className="mono faint">{t("ui.pages.findfile.all.files.and.folders.inside")}</span>}</span>
 				<span className="mono faint">{versionTypeLabel(version, result.isDir)}</span>
 				{downloadable && <FileDownloadButton target={downloadTarget} label={t("ui.download.actionNamed", { name })} />}
 				<button onClick={() => toggleResult(result)} aria-label={t("ui.fileHistory.removeNamed", { name })}>{t("ui.pages.findfile.remove")}</button>
-			</div>;
+			</div>{destinationPerItem && itemDestination(result)}</Fragment>;
 		})}</div>
-		{restoreSelectionConflict && <div className="inline-error" role="alert">{restoreSelectionConflict}</div>}
-		{kopiaFolderSelectionConflict && <div className="inline-error" role="alert">{kopiaFolderSelectionConflict}</div>}
-		<label className="field"><span>{t("ui.pages.findfile.restore.destination")}</span><DirectoryField value={effectiveTargetPath} onChange={setTargetPath} placeholder={kopiaSelectionIncludesFile ? t("ui.restore.chooseExistingFolder") : t("ui.pages.findfile.choose.a.new.or.existing.destination")} originalLocations={restoreOriginalLocations} /></label>
+		{!destinationPerItem && <label className="field"><span>{t("ui.pages.findfile.restore.destination")}</span><DirectoryField value={targetPath} onChange={setTargetPath} placeholder={t("ui.pages.findfile.choose.a.new.or.existing.destination")} originalLocations={itemOriginalLocations(selectedResults, selectedResults.length > 1)} /></label>}
+		{!destinationPerItem && !sameNameFiles && <p className="find-destination-note">{sharedDestinationNote}</p>}
+		{nameNotes}
 			<button className="btn primary find-restore-button" disabled={!canRestore} onClick={reviewRestore}><Icon name="restore" size={14} />{t("ui.pages.findfile.review.restore")}</button>
 		</aside>;
-		const showSearchSurface = allVaults || Boolean(error || indexing || searching || matchesVisible || indexState?.repositoryFailed || (indexState?.failedSnapshots ?? 0) > 0);
+		const showSearchSurface = allVaults || Boolean(cache.problem || error || indexing || searching || matchesVisible || indexState?.repositoryFailed || (indexState?.failedSnapshots ?? 0) > 0);
 		const SearchSurface = allVaults ? "section" : "div";
 
 	    return (
 		<>
 			<PortalSurface target={searchTarget}>
 			{showSearchSurface && <SearchSurface className="find-history-section find-search-section find-vault-matches" aria-labelledby={allVaults ? `${sectionId}-search-heading` : undefined}>
-				{allVaults && <div className="section-heading find-all-vault-heading"><div><h2 id={`${sectionId}-search-heading`}>{searchCommand ? t("ui.fileHistory.matchesInVault", { vault: repository.name }) : repository.name}</h2></div><Tooltip content={SNAPSHOT_HISTORY_TOOLTIP()}><button className="metadata-force-link" aria-label={t("ui.fileHistory.refreshHistoryForVault", { vault: repository.name })} disabled={forcingMetadata} onClick={forceRefresh}>{forcingMetadata && <span className="spinner" />}{t("ui.pages.findfile.refresh.snapshot.history")}</button></Tooltip></div>}
+				{allVaults && <div className="section-heading find-all-vault-heading"><div><h2 id={`${sectionId}-search-heading`}>{searchCommand ? t("ui.fileHistory.matchesInVault", { vault: repository.name }) : repository.name}</h2></div><Tooltip content={SNAPSHOT_HISTORY_TOOLTIP()}><button className="metadata-force-link" aria-label={t("ui.fileHistory.refreshHistoryForVault", { vault: repository.name })} disabled={forcingMetadata || cacheProblem} onClick={forceRefresh}>{forcingMetadata && <span className="spinner" />}{t("ui.pages.findfile.refresh.snapshot.history")}</button></Tooltip></div>}
+				{cache.problem && <MetadataCacheNotice repositoryId={repository.id} vaultName={repository.name} problem={cache.problem} failedRetries={cache.failedRetries} retrying={cacheRetrying} onRetry={retryCache} onReset={cacheReset} />}
 				{error && <div className="inline-error">{error}</div>}
-				{indexState?.repositoryFailed && <div className="inline-notice" role="status">{t("ui.pages.findfile.backup.history.could.not.be.refreshed.search.and.browsing.remain.disab")}</div>}
-				{indexState?.headerValid && (indexState.failedSnapshots ?? 0) > 0 && <div className="inline-notice" role="status">{t("ui.fileHistory.indexingFailed", { count: indexState.failedSnapshots ?? 0 })} <button className="btn" onClick={() => void retryIndex()} disabled={retryingIndex}>{retryingIndex ? t("ui.fileHistory.retrying") : t("ui.fileHistory.retry")}</button></div>}
-				<MetadataIndexNotice active={indexing} paused={metadataPaused} stage={metadataStage} completeHeaderListing={completeHeaderListing} state={indexState} blockSearchAndBrowse />
+				{!cache.problem && indexState?.repositoryFailed && <div className="inline-notice" role="status">{t("ui.pages.findfile.backup.history.could.not.be.refreshed.search.and.browsing.remain.disab")}</div>}
+				{!cache.problem && indexState?.headerValid && (indexState.failedSnapshots ?? 0) > 0 && <div className="inline-notice" role="status">{t("ui.fileHistory.indexingFailed", { count: indexState.failedSnapshots ?? 0 })} <button className="btn" onClick={() => void retryIndex()} disabled={retryingIndex}>{retryingIndex ? t("ui.fileHistory.retrying") : t("ui.fileHistory.retry")}</button></div>}
+				<MetadataIndexNotice active={indexing && !cache.problem} paused={metadataPaused} stage={metadataStage} completeHeaderListing={completeHeaderListing} state={indexState} blockSearchAndBrowse />
 				{searching && <Loading />}
 				{!searching && matchesVisible && results && results.length === 0 && <EmptyState icon="file" title={t("ui.pages.findfile.no.matches")}><p>{t("ui.fileHistory.noMatchesForQuery", { query: searchedQuery })}</p></EmptyState>}
 
@@ -1495,7 +1688,7 @@ function VaultFileHistory({
 			<PortalSurface target={browseTarget}>
 			<section className="find-history-section find-browse-section" aria-labelledby={`${sectionId}-browse-heading`}>
 				<div className="section-heading"><div><h2 id={`${sectionId}-browse-heading`}>{allVaults ? t("ui.fileHistory.browseNamedVault", { vault: repository.name }) : t("ui.fileHistory.browseVault")}</h2></div></div>
-				{indexBlocked ? <EmptyState icon="history" title={t("ui.pages.findfile.indexing.snapshot.metadata")}><p>{t("ui.pages.findfile.search.and.browsing.is.disabled.while.indexing.completes")}</p></EmptyState> : <div className="find-file-workspace browse-workspace">
+				{cache.problem ? <EmptyState icon="history" title={t("ui.metadataCache.fileHistoryUnavailableTitle")}><p>{t("ui.metadataCache.fileHistoryUnavailableBody")}</p></EmptyState> : historyLoadFailed ? <EmptyState icon="history" title={t("ui.fileHistory.loadFailedTitle")}><p>{t("ui.fileHistory.loadFailedBody")}</p></EmptyState> : indexBlocked ? <EmptyState icon="history" title={t("ui.pages.findfile.indexing.snapshot.metadata")}><p>{t("ui.pages.findfile.search.and.browsing.is.disabled.while.indexing.completes")}</p></EmptyState> : <div className="find-file-workspace browse-workspace">
 								{restorePanel}
 								<div className="browse-vault-panel">
 									{(() => { const key = browseRootKey; const items = browseItems[key]; const page = browsePages[key]; return <section className="find-presentation-group without-heading" aria-label={allVaults ? t("ui.fileHistory.browseNamedVaultFiles", { vault: repository.name }) : t("ui.fileHistory.browseVaultFiles")}>
@@ -1513,13 +1706,12 @@ function VaultFileHistory({
 			{reviewedRestore && <Modal title={t("ui.pages.findfile.review.restore")} onClose={dismissReviewedRestore} wide>
 				<fieldset className="modal-workflow-fields" disabled={restoring}>
                 <p className="muted modal-intro">{reviewedRestore.mode === "single" ? t("ui.fileHistory.singleDateHelp") : reviewedRestore.mode === "version" ? t("ui.fileHistory.fileVersionHelp") : t("ui.fileHistory.perItemHelp")}</p>
-				<div className="find-confirm-list">{reviewedRestore.rows.map((row) => <div className="find-confirm-row" key={row.key}><Icon name={row.isDir ? "folder" : "file"} size={15} /><span><strong><FilePathLabel value={row.path} /></strong><span className="mono">{formatDate(row.timestamp)} · {row.isDir ? t("ui.findFile.folderType") : t("ui.findFile.fileType")}</span></span></div>)}</div>
-                <div className="find-confirm-destination"><span>{t("ui.pages.findfile.destination")}</span><strong className="mono"><bdi dir="ltr">{displayPath(reviewedRestore.targetPath)}</bdi></strong></div>
+				<div className="find-confirm-list">{reviewedRestore.rows.map((row) => <div className="find-confirm-row" key={row.key}><Icon name={row.isDir ? "folder" : "file"} size={15} /><span><strong className="find-confirm-source"><bdi dir="ltr">{row.path}</bdi></strong><span className="mono">{formatDate(row.timestamp)} · {row.isDir ? t("ui.findFile.folderType") : t("ui.findFile.fileType")}</span><RestoredToLine to={row.restoredTo} /></span></div>)}</div>
 				{(restoreCapability(selectedRepository, engines)?.conflictModes.length ?? 0) <= 1
 					? <p className="muted">{restoreCapability(selectedRepository, engines)?.conflictModes[0]?.description}</p>
 					: <label className="field"><span>{t("ui.pages.findfile.should.existing.files.be.overwritten")}</span><select value={reviewedRestore.conflictMode} onChange={(event) => setReviewedRestore((current) => current ? { ...current, conflictMode: event.target.value } : current)}>{restoreCapability(selectedRepository, engines)?.conflictModes.map((mode) => <option key={mode.id} value={mode.id}>{restoreConflictModeLabel(mode)}</option>)}</select></label>}
 				</fieldset>
-				{nameRefusal && <div className="inline-error" role="alert">{nameRefusal.fileSource ? t("ui.restore.selectionNameInvalidSingleFile") : t("ui.restore.selectionNameInvalid")}{nameRefusal.offer && <> <button type="button" className="btn" disabled={restoring} onClick={() => void doRestore(nameRefusal.offer?.items)}>{t("ui.restore.restoreContainingFolder")}</button>{nameRefusal.offer.folders.map((folder) => <span key={folder}> <strong><FilePathLabel value={folder} /></strong></span>)}</>}</div>}
+				{nameRefusal && <div className="inline-error" role="alert">{nameRefusal.fileSource ? t("ui.restore.selectionNameInvalidSingleFile") : t("ui.restore.selectionNameInvalid")}{nameRefusal.offer && <> <button type="button" className="btn" disabled={restoring} onClick={() => void doRestore(nameRefusal.offer?.items)}>{t("ui.restore.restoreContainingFolder")}</button>{nameRefusal.offer.folders.map((index) => <span key={index}> <strong><FilePathLabel value={nameRefusal.offer!.items[index].path} /></strong><RestoredToLine to={itemsRestoredTo(selectedRepository.engine, serverOS, reviewedRestore.targetPath, nameRefusal.offer!.items)[index]} /></span>)}</>}</div>}
 				<div className="modal-footer"><button className="btn" disabled={restoring} onClick={dismissReviewedRestore}>{t("ui.findFile.back")}</button><button className="btn primary" disabled={restoring} onClick={() => void doRestore()}>{restoring && <span className="spinner" />}<Icon name="restore" size={14} />{t("ui.pages.findfile.restore.selected")}</button></div>
 			</Modal>}
 

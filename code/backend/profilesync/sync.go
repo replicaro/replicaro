@@ -129,6 +129,24 @@ func profileBytesPreserving(repo models.Repository, jobs []models.BackupJob, dor
 	return vaultprofile.Marshal(profile)
 }
 
+// DormantJobs returns the job definitions this computer's profile carries for a
+// vault without having them as local jobs.
+func DormantJobs(db *sql.DB, repositoryID string) ([]vaultprofile.BackupJob, error) {
+	rows, err := database.ListDormantRecoveryJobs(db, repositoryID)
+	if err != nil {
+		return nil, err
+	}
+	dormant := make([]vaultprofile.BackupJob, 0, len(rows))
+	for _, row := range rows {
+		var definition vaultprofile.BackupJob
+		if err := json.Unmarshal([]byte(row.DefinitionJSON), &definition); err != nil || definition.JobUUID != row.JobID {
+			return nil, fmt.Errorf("decode dormant recovery job %s", row.JobID)
+		}
+		dormant = append(dormant, definition)
+	}
+	return dormant, nil
+}
+
 // ProjectRepositoryProfileSize builds the next canonical profile entirely
 // from local authoritative definitions and the best stable attachment facts
 // already available locally. It performs no provider, rclone, or publication
@@ -142,17 +160,9 @@ func ProjectRepositoryProfileSize(db *sql.DB, repositoryID string) (int, error) 
 	if err != nil {
 		return 0, err
 	}
-	dormantRows, err := database.ListDormantRecoveryJobs(db, repositoryID)
+	dormant, err := DormantJobs(db, repositoryID)
 	if err != nil {
 		return 0, err
-	}
-	dormant := make([]vaultprofile.BackupJob, 0, len(dormantRows))
-	for _, row := range dormantRows {
-		var definition vaultprofile.BackupJob
-		if err := json.Unmarshal([]byte(row.DefinitionJSON), &definition); err != nil || definition.JobUUID != row.JobID {
-			return 0, fmt.Errorf("decode dormant recovery job %s", row.JobID)
-		}
-		dormant = append(dormant, definition)
 	}
 	revision := int64(1)
 	previousUpdatedAt := time.Time{}
@@ -305,17 +315,9 @@ func syncRepositoryUnderLock(ctx context.Context, db *sql.DB, repositoryID strin
 	if err != nil {
 		return err
 	}
-	dormantRows, err := database.ListDormantRecoveryJobs(db, repositoryID)
+	dormant, err := DormantJobs(db, repositoryID)
 	if err != nil {
 		return err
-	}
-	dormant := make([]vaultprofile.BackupJob, 0, len(dormantRows))
-	for _, row := range dormantRows {
-		var definition vaultprofile.BackupJob
-		if err := json.Unmarshal([]byte(row.DefinitionJSON), &definition); err != nil || definition.JobUUID != row.JobID {
-			return fmt.Errorf("decode dormant recovery job %s", row.JobID)
-		}
-		dormant = append(dormant, definition)
 	}
 	var data []byte
 	options := vaultprofile.PublishOptions{}
@@ -349,7 +351,10 @@ func syncRepositoryUnderLock(ctx context.Context, db *sql.DB, repositoryID strin
 			if errors.Is(readErr, os.ErrNotExist) {
 				createOnly = true
 			} else if readErr != nil {
-				err = readErr
+				// An own profile that can't be opened is conclusive here as it
+				// is for a job: only a reconnect can go on from it. The worker
+				// must not write over it or go back to the previous copy.
+				err = vaultprofile.ExplainRecoveryProfileFailure(readErr, repo.ColdStorage)
 			} else {
 				current, parseErr := vaultprofile.Parse(read.Data)
 				if parseErr != nil {

@@ -72,7 +72,7 @@ func readFreshVaultOwnershipForTransfer(ctx context.Context, repo models.Reposit
 	store := vaultprofile.Store{Repository: repo}
 	rootRead, err := store.ReadDetailed(ctx)
 	if err != nil {
-		return vaultprofile.Root{}, vaultprofile.Profile{}, nil, vaultprofile.ExplainSavedVaultPasswordFailure(err)
+		return vaultprofile.Root{}, vaultprofile.Profile{}, nil, vaultprofile.ExplainRecoveryProfileFailure(err, repo.ColdStorage)
 	}
 	root, err := validateFreshVaultOwnershipRoot(repo, rootRead, allowed)
 	if err != nil {
@@ -80,6 +80,9 @@ func readFreshVaultOwnershipForTransfer(ctx context.Context, repo models.Reposit
 	}
 	ownerRead, err := store.ForProfile(root.VaultOwner.ProfileUUID).ReadDetailed(ctx)
 	if err != nil {
+		if root.VaultOwner.ProfileUUID == repo.ProfileUUID {
+			err = vaultprofile.ExplainRecoveryProfileFailure(err, repo.ColdStorage)
+		}
 		return vaultprofile.Root{}, vaultprofile.Profile{}, nil, err
 	}
 	owner, err := validateFreshVaultOwnerProfile(repo, root, ownerRead)
@@ -147,7 +150,7 @@ func readFreshVaultOwnershipStatus(ctx context.Context, repo models.Repository, 
 	store := vaultprofile.Store{Repository: repo}
 	objects, err := store.ReadOwnershipObjects(ctx, repo.ProfileUUID)
 	if err != nil {
-		return vaultprofile.Root{}, vaultprofile.Profile{}, vaultprofile.Profile{}, explainOwnershipObjectsReadFailure(objects, err)
+		return vaultprofile.Root{}, vaultprofile.Profile{}, vaultprofile.Profile{}, explainOwnershipObjectsReadFailure(objects, err, repo.ColdStorage)
 	}
 	if _, err := vaultprofile.ValidateRootIdentityResult(objects.Root, repo); err != nil {
 		return vaultprofile.Root{}, vaultprofile.Profile{}, vaultprofile.Profile{}, err
@@ -169,9 +172,9 @@ func readFreshVaultOwnershipStatus(ctx context.Context, repo models.Repository, 
 	return root, owner, local, nil
 }
 
-func explainOwnershipObjectsReadFailure(objects vaultprofile.OwnershipObjects, err error) error {
+func explainOwnershipObjectsReadFailure(objects vaultprofile.OwnershipObjects, err error, coldStorage bool) error {
 	if len(objects.Root.Data) == 0 {
-		return fmt.Errorf("verify protected vault root: %w", vaultprofile.ExplainSavedVaultPasswordFailure(err))
+		return fmt.Errorf("verify protected vault root: %w", vaultprofile.ExplainRecoveryProfileFailure(err, coldStorage))
 	}
 	return err
 }
@@ -296,7 +299,7 @@ func adoptReviewedRootVaultCare(db *sql.DB, repo models.Repository, root vaultpr
 func readLocalOwnerCandidate(ctx context.Context, repo models.Repository) (vaultprofile.Profile, error) {
 	data, err := (vaultprofile.Store{Repository: repo}).ForProfile(repo.ProfileUUID).Read(ctx)
 	if err != nil {
-		return vaultprofile.Profile{}, err
+		return vaultprofile.Profile{}, vaultprofile.ExplainRecoveryProfileFailure(err, repo.ColdStorage)
 	}
 	profile, err := vaultprofile.Parse(data)
 	if err != nil || profile.VaultUUID != repo.ID || profile.ProfileUUID != repo.ProfileUUID ||
@@ -381,7 +384,7 @@ func readOwnerVaultCare(ctx context.Context, repo models.Repository) (vaultprofi
 	objects, err := (vaultprofile.Store{Repository: repo}).
 		ReadOwnershipObjects(ctx, repo.ProfileUUID)
 	if err != nil {
-		return vaultprofile.Root{}, nil, explainOwnershipObjectsReadFailure(objects, err)
+		return vaultprofile.Root{}, nil, explainOwnershipObjectsReadFailure(objects, err, repo.ColdStorage)
 	}
 	root, err := validateFreshVaultOwnershipRoot(repo, objects.Root, nil)
 	if err != nil {
@@ -466,7 +469,7 @@ func handleVaultOwnership(db *sql.DB) http.HandlerFunc {
 		}
 		repo, err := repoFromRequest(db, r)
 		if err != nil {
-			writeError(w, http.StatusNotFound, err)
+			writeError(w, lookupFailureStatus(err), err)
 			return
 		}
 		switch r.Method {

@@ -31,10 +31,7 @@ type syncRequest struct {
 	intent              syncIntent
 	bypassEntryCooldown bool
 	snapshotIDs         []string
-	bucketCandidateOnly bool
 	postBackup          bool
-	backupSnapshotIDs   []string
-	retainedSizing      bool
 	accessRequest       bool
 	accessNeededIDs     []string
 	diagnosticQueuedAt  time.Time
@@ -176,6 +173,7 @@ var metadataEntrySetExists = database.MetadataEntrySetExistsForSnapshot
 var markMetadataSnapshotFailed = database.MarkMetadataSnapshotFailedForRefresh
 var markMetadataRepositoryFailed = database.MarkMetadataRepositoryFailed
 var reconcileMetadataHeadersComplete = database.ReconcileMetadataSnapshotHeadersCompleteForRefreshGenerationContext
+var removeForgottenMetadataSnapshots = database.RemoveForgottenMetadataSnapshotsForRefreshContext
 var completeMetadataRefresh = database.CompleteMetadataRefreshContext
 var metadataNow = time.Now
 
@@ -258,13 +256,14 @@ func withoutCooperativeCancellation(err error) error {
 }
 
 // ScheduleRepositorySyncAfterBackup preserves the complete mutation inventory
-// pass. Only the preliminary sizing decision differs for Keep all: it uses the
-// new backup header, while retention requires the retained maximum. Joining an
-// already-pending complete request counts as success: each backup records that
-// its reconciliation is retained even when writers coalesce into one pass.
-func ScheduleRepositorySyncAfterBackup(db *sql.DB, repo models.Repository, snapshotID string, retention bool) bool {
+// pass. Joining an already-pending complete request counts as success: each
+// backup records that its reconciliation is retained even when writers
+// coalesce into one pass. It needs neither the new snapshot's ID nor whether
+// retention ran: that pass lists every snapshot anyway, and picks the bucket
+// count for new lists from that listing.
+func ScheduleRepositorySyncAfterBackup(db *sql.DB, repo models.Repository) bool {
 	return scheduleRepositorySyncWithPendingJoin(db, syncRequest{repository: repo, intent: intentHeaders, bypassEntryCooldown: true,
-		postBackup: true, backupSnapshotIDs: []string{snapshotID}, retainedSizing: retention}, false, true)
+		postBackup: true}, false, true)
 }
 
 // ScheduleRepositoryAccessWithReader keeps coordinator ownership and all
@@ -304,6 +303,9 @@ func ScheduleRepositoryAccessWithReader(db, readDB *sql.DB, repo models.Reposito
 	}
 	if request.intent == intentEntries {
 		needed, err := database.MetadataSnapshotsNeedingIndex(readDB, repo.ID, now, false)
+		if errors.Is(err, database.ErrMetadataIndexingUnavailable) {
+			return true, nil
+		}
 		if err != nil {
 			return false, err
 		}
@@ -314,6 +316,9 @@ func ScheduleRepositoryAccessWithReader(db, readDB *sql.DB, repo models.Reposito
 				return false, nil
 			}
 			marks, err := database.MetadataSnapshotsNeedingMarks(context.Background(), readDB, repo.ID)
+			if errors.Is(err, database.ErrMetadataIndexingUnavailable) {
+				return true, nil
+			}
 			if err != nil || len(marks) == 0 {
 				return false, err
 			}
@@ -332,7 +337,7 @@ func ScheduleRepositoryAccessWithReader(db, readDB *sql.DB, repo models.Reposito
 }
 
 func requestFollowup(active, next syncRequest) (syncRequest, bool) {
-	if active.bucketCandidateOnly && !next.bucketCandidateOnly || active.postBackup && !next.postBackup && next.intent == intentHeaders {
+	if active.postBackup && !next.postBackup && next.intent == intentHeaders {
 		return next, true
 	}
 	if next.intent > active.intent {
@@ -408,16 +413,6 @@ func retryCoolingDown(value string, now time.Time) bool {
 }
 
 func strongerRequest(current, next syncRequest) syncRequest {
-	wasEmpty := current.intent == 0
-	// A coalesced full refresh broadens sizing to retained headers, but any
-	// pending backup still requires its new contents to be cached first.
-	manualHeaders := current.intent == intentHeaders && !current.postBackup && !current.bucketCandidateOnly ||
-		next.intent == intentHeaders && !next.postBackup && !next.bucketCandidateOnly
-	if wasEmpty {
-		current.bucketCandidateOnly = next.bucketCandidateOnly
-	} else {
-		current.bucketCandidateOnly = current.bucketCandidateOnly && next.bucketCandidateOnly
-	}
 	if current.diagnosticQueuedAt.IsZero() ||
 		(!next.diagnosticQueuedAt.IsZero() && next.diagnosticQueuedAt.Before(current.diagnosticQueuedAt)) {
 		current.diagnosticQueuedAt = next.diagnosticQueuedAt
@@ -428,8 +423,6 @@ func strongerRequest(current, next syncRequest) syncRequest {
 		current.intent = next.intent
 	}
 	current.postBackup = current.postBackup || next.postBackup
-	current.retainedSizing = current.retainedSizing || next.retainedSizing || manualHeaders
-	current.backupSnapshotIDs = mergeBackupSnapshotIDs(current.backupSnapshotIDs, next.backupSnapshotIDs)
 	current.repository = next.repository
 	current.bypassEntryCooldown = current.bypassEntryCooldown || next.bypassEntryCooldown
 	if currentWasGeneral || nextIsGeneral {
@@ -448,30 +441,6 @@ func strongerRequest(current, next syncRequest) syncRequest {
 	}
 	current.snapshotIDs = merged
 	return current
-}
-
-// mergeBackupSnapshotIDs returns the IDs of both lists, each one once, in the
-// order they first appear. A sync that a backup interrupts is merged into the
-// pending request more than once before it resumes, so a plain append would
-// double or triple the list on every interruption, and a long index rebuild
-// under frequent backups would grow it until memory ran out. The only reader
-// uses the IDs as a set. The result is a new slice, so the request that is
-// still active never shares it with the pending one.
-func mergeBackupSnapshotIDs(current, next []string) []string {
-	if len(current) == 0 && len(next) == 0 {
-		return nil
-	}
-	seen := make(map[string]bool, len(current)+len(next))
-	merged := make([]string, 0, len(current)+len(next))
-	for _, ids := range [][]string{current, next} {
-		for _, id := range ids {
-			if !seen[id] {
-				seen[id] = true
-				merged = append(merged, id)
-			}
-		}
-	}
-	return merged
 }
 
 func scheduleRepositorySync(db *sql.DB, request syncRequest, rerunIfActive bool) bool {
@@ -498,10 +467,6 @@ func scheduleRepositorySyncWithPendingJoin(db *sql.DB, request syncRequest, reru
 		return acceptPendingJoin || rerunIfActive || !alreadyPending
 	}
 	if coordinator.running[key] {
-		if coordinator.activeStage[key] == "rebuilding_entries" && (request.accessRequest || !request.postBackup) {
-			coordinator.mu.Unlock()
-			return rerunIfActive
-		}
 		if followup, retain := requestFollowup(coordinator.activeRequest[key], request); rerunIfActive && retain {
 			coordinator.pending[key] = strongerRequest(coordinator.pending[key], followup)
 			coordinator.mu.Unlock()
@@ -774,7 +739,7 @@ func repositoryCoordinatorObservation(db *sql.DB, repo models.Repository) coordi
 	defer coordinator.mu.Unlock()
 	_, pending := coordinator.pending[key]
 	stage := coordinator.activeStage[key]
-	if stage == "publishing_entries" || stage == "rebuilding_entries" {
+	if stage == "publishing_entries" {
 		stage = "indexing_entries"
 	}
 	return coordinatorObservation{state: CoordinatorState{
@@ -1017,11 +982,10 @@ func repositoryLockKey(repo models.Repository) string {
 // reserves a newer generation (which this refresh cannot publish over) only
 // when the grouping already published in the cache is stale for the new jobs.
 // It reserves nothing when the published grouping was not yet stale, when the
-// vault was never indexed, or when the cache could not be read at that moment
-// (for example while this refresh is rebuilding it). In those cases this
-// refresh may publish the grouping of the jobs it read. That is presentation
-// only, because restore addressing never uses grouping roots, and the next
-// header refresh corrects it.
+// vault was never indexed, or when the cache could not be read at that moment.
+// In those cases this refresh may publish the grouping of the jobs it read.
+// That is presentation only, because restore addressing never uses grouping
+// roots, and the next header refresh corrects it.
 func visibleSnapshotsForProfile(db *sql.DB, repo models.Repository, snapshots []models.Snapshot) ([]models.Snapshot, error) {
 	jobSources, err := database.JobSourcesForRepository(db, repo.ID)
 	if err != nil {
@@ -1033,7 +997,7 @@ func visibleSnapshotsForProfile(db *sql.DB, repo models.Repository, snapshots []
 	}
 	visible := make([]models.Snapshot, 0, len(snapshots))
 	for _, snapshot := range snapshots {
-		snapshot = models.PresentSnapshot(snapshot, repo.ProfileUUID, knownJobs)
+		snapshot = models.PresentSnapshot(snapshot, repo, knownJobs)
 		if snapshot.Presentation != models.SnapshotPresentationHidden {
 			snapshot.MetadataGroupingRoot = database.MetadataGroupingRoot(repo.Engine, repo.ProfileUUID, snapshot, jobSources)
 			visible = append(visible, snapshot)
@@ -1062,8 +1026,7 @@ func syncRepository(ctx context.Context, db *sql.DB, repo models.Repository) err
 }
 
 // The caller holds the coordinator's local repository serialization as well as
-// the enclosing operation's vault admission. A fresh bucket-candidate pass keeps
-// both admissions and reuses this body without reacquiring either lock.
+// the enclosing operation's vault admission.
 func syncRepositoryLocked(ctx context.Context, db *sql.DB, repo models.Repository) (resultErr error) {
 	request, ok := ctx.Value(syncIntentContextKey{}).(syncRequest)
 	if !ok {
@@ -1168,9 +1131,9 @@ func syncRepositoryLocked(ctx context.Context, db *sql.DB, repo models.Repositor
 		if err != nil {
 			return &repositoryRefreshError{err: &engineError{output: output, err: err}}
 		}
-		// Every header refresh (after a backup, Force, connect, access and the
-		// bucket check) passes here, before the listing can replace the cached
-		// snapshot list or start a cache rebuild below.
+		// Every header refresh (after a backup, Force, connect and access)
+		// passes here, before the listing can replace the cached snapshot list
+		// or remove anything from it below.
 		if repo.Engine == engines.ResticID {
 			if err := checkResticHeaderListing(ctx, db, repo, manager, indexSession, indexedSnapshots); err != nil {
 				return err
@@ -1205,28 +1168,8 @@ func syncRepositoryLocked(ctx context.Context, db *sql.DB, repo models.Repositor
 		for _, item := range indexedSnapshots {
 			snapshots = append(snapshots, item.Snapshot)
 		}
-		if !request.postBackup || !state.HeaderValid {
-			rebuilt, rebuildErr := maybeRebuildMetadata(ctx, db, repo, indexedSnapshots, indexSession, manager, closeIndexSession)
-			if rebuildErr != nil {
-				if errors.Is(rebuildErr, database.ErrMetadataIndexingUnavailable) {
-					return rebuildErr
-				}
-				// The unpublished replacement cannot retain per-snapshot failures.
-				// Cleanup has finished; record the failure on the original cache so
-				// ordinary access respects the existing repository retry cooldown.
-				return &repositoryRefreshError{err: rebuildErr}
-			}
-			if rebuilt {
-				return nil
-			}
-			if request.bucketCandidateOnly {
-				// A no-resize decision still owns a native session. Its close
-				// failure must use the same status/cooldown as a header refresh.
-				if err := closeIndexSession(); err != nil {
-					return &repositoryRefreshError{err: err}
-				}
-				return nil
-			}
+		if err := selectMetadataBucketCount(ctx, db, repo, snapshots); err != nil {
+			return &repositoryRefreshError{err: fmt.Errorf("select metadata bucket count: %w", err)}
 		}
 		headerPublicationDiagnostic.Snapshots = len(snapshots)
 		if err := ctx.Err(); err != nil {
@@ -1235,6 +1178,15 @@ func syncRepositoryLocked(ctx context.Context, db *sql.DB, repo models.Repositor
 		setCoordinatorStage(db, repo, "publishing_entries")
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		// Snapshots the engine no longer lists leave the cache in batches that
+		// commit one by one, so a backup arriving during a long removal keeps
+		// what was already removed. The returned generation is the one this
+		// refresh publishes: removal marks the cache out of date before its
+		// first batch.
+		observedGeneration, err = removeForgottenMetadataSnapshots(ctx, db, repo.ID, snapshots, observedGeneration)
+		if err != nil {
+			return &repositoryRefreshError{err: fmt.Errorf("remove forgotten snapshots from the metadata cache: %w", err)}
 		}
 		observedGeneration, contentIndexRequired, err = reconcileMetadataHeadersComplete(
 			ctx, db, repo.ID, snapshots, metadataNow().UTC(), observedGeneration,
@@ -1261,8 +1213,8 @@ func syncRepositoryLocked(ctx context.Context, db *sql.DB, repo models.Repositor
 			// snapshot without marks against its current neighbour, for
 			// example when an earlier refresh stopped (cancelled, or
 			// Replicaro closed) after storing the listings but before their
-			// diffs ran. A removed backup doesn't come here: it changes the
-			// headers and takes the path below.
+			// diffs ran, or when the removal of forgotten snapshots above
+			// took away the backup a snapshot was compared with.
 			if err := indexResticMarks(ctx, db, manager, repo, snapshotIndexReadersPerRepository); err != nil {
 				// A cancelled ctx can surface as sql.ErrTxDone from the marks
 				// write; report the cancellation instead, as the path below does.
@@ -1274,15 +1226,8 @@ func syncRepositoryLocked(ctx context.Context, db *sql.DB, repo models.Repositor
 			if err := closeIndexSession(); err != nil {
 				return &repositoryRefreshError{err: err}
 			}
-			cleared, completeErr := completeMetadataRefresh(ctx, db, repo.ID, observedGeneration)
-			if completeErr != nil {
+			if _, completeErr := completeMetadataRefresh(ctx, db, repo.ID, observedGeneration); completeErr != nil {
 				return &repositoryRefreshError{err: fmt.Errorf("publish complete metadata cache: %w", completeErr)}
-			}
-			if !cleared {
-				return nil
-			}
-			if request.postBackup {
-				return evaluateBackupMetadataBuckets(ctx, db, repo, request, indexedSnapshots)
 			}
 			return nil
 		}
@@ -1466,19 +1411,12 @@ func syncRepositoryLocked(ctx context.Context, db *sql.DB, repo models.Repositor
 		return firstErr
 	}
 	if completeHeaderRefresh {
-		cleared, err := completeMetadataRefresh(ctx, db, repo.ID, observedGeneration)
-		if err != nil {
+		// When a newer local mutation won the generation race, nothing is
+		// cleared: only the reconciliation for that reservation may make the
+		// direct union catalog available.
+		if _, err := completeMetadataRefresh(ctx, db, repo.ID, observedGeneration); err != nil {
 			return &repositoryRefreshError{err: fmt.Errorf("publish complete metadata cache: %w", err)}
 		}
-		if !cleared {
-			// A newer local mutation won the generation race. Only the reconciliation
-			// for that reservation may make the direct union catalog available.
-			return nil
-		}
-		if request.postBackup {
-			return evaluateBackupMetadataBuckets(ctx, db, repo, request, indexedSnapshots)
-		}
-		return nil
 	}
 	return nil
 }
@@ -1825,88 +1763,29 @@ func resticWarningExcerpt(warnings string) string {
 	return excerpt.String()
 }
 
-// The automatic first check is deliberately local and follows successful new
-// header/content publication. A candidate re-enters a complete fresh header
-// pass under this same admitted low-priority operation before choosing a count.
-func evaluateBackupMetadataBuckets(ctx context.Context, db *sql.DB, repo models.Repository, request syncRequest, items []engines.SnapshotIndexItem) error {
+// selectMetadataBucketCount picks the bucket count for new block lists from
+// this complete refresh's own listing, before any content is indexed. A cache
+// that was never reconciled takes the required count as it is; otherwise the
+// count changes only when the requirement has doubled or halved. Lists already
+// written keep the count they were grouped by, so a change costs nothing more
+// than this update and affects only snapshots indexed from now on.
+func selectMetadataBucketCount(ctx context.Context, db *sql.DB, repo models.Repository, snapshots []models.Snapshot) error {
 	current, err := database.MetadataBucketCount(ctx, db, repo.ID)
 	if err != nil {
 		return err
 	}
-	selected := []models.Snapshot{}
-	ids := map[string]bool{}
-	for _, id := range request.backupSnapshotIDs {
-		ids[id] = true
-	}
-	for _, item := range items {
-		if request.retainedSizing || ids[item.Snapshot.ID] {
-			selected = append(selected, item.Snapshot)
-		}
-	}
-	required := database.RequiredMetadataBucketCount(selected, current)
-	if !database.MetadataBucketResizeRequired(current, required) {
-		return nil
-	}
-	// The caller retains the same local serialization and low-priority vault
-	// admission throughout this follow-up. The nested pass uses a distinct
-	// request and never recursively schedules work.
-	next := syncRequest{repository: repo, intent: intentHeaders, bypassEntryCooldown: true, bucketCandidateOnly: true}
-	return syncRepositoryLocked(context.WithValue(ctx, syncIntentContextKey{}, next), db, repo)
-}
-
-func maybeRebuildMetadata(ctx context.Context, db *sql.DB, repo models.Repository, items []engines.SnapshotIndexItem, session engines.SnapshotIndexSession, manager engines.Engine, closeSession func() error) (bool, error) {
-	current, err := database.MetadataBucketCount(ctx, db, repo.ID)
-	if err != nil {
-		return false, err
-	}
-	snapshots := make([]models.Snapshot, 0, len(items))
-	rebuild := make([]database.MetadataRebuildSnapshot, 0, len(items))
-	byID := map[string]engines.SnapshotIndexItem{}
-	for _, item := range items {
-		snapshots = append(snapshots, item.Snapshot)
-		rebuild = append(rebuild, database.MetadataRebuildSnapshot{Snapshot: item.Snapshot, Identity: snapshotEntrySetIdentity(repo, item)})
-		byID[item.Snapshot.ID] = item
-	}
 	required := database.RequiredMetadataBucketCount(snapshots, current)
 	lastReconciled, err := database.MetadataLastReconciled(db, repo.ID)
 	if err != nil {
-		return false, err
+		return err
 	}
-	if lastReconciled == "" && required != current {
-		initialized, err := database.InitializeMetadataBucketCount(ctx, db, repo.ID, required)
-		if err != nil || initialized {
-			// Empty caches use the ordinary bounded listing windows below. A
-			// partially indexed cache must still regroup its existing membership.
-			return false, err
-		}
+	if required == current || lastReconciled != "" && !database.MetadataBucketResizeRequired(current, required) {
+		return nil
 	}
-	if !database.MetadataBucketResizeRequired(current, required) {
-		return false, nil
+	changed, err := database.SetMetadataBucketCount(ctx, db, repo.ID, required)
+	if err != nil || !changed {
+		return err
 	}
-	setCoordinatorStage(db, repo, "rebuilding_entries")
-	err = database.RebuildMetadataCache(ctx, db, repo.ID, required, rebuild, func(ctx context.Context, snapshot models.Snapshot) ([]models.SnapshotEntry, error) {
-		result := listSnapshotIndexWindow(ctx, db, manager, session, repo, []engines.SnapshotIndexItem{byID[snapshot.ID]})[0]
-		if result.err != nil {
-			return nil, &engineError{output: result.output, err: result.err}
-		}
-		return result.entries, nil
-	}, closeSession)
-	return true, err
-}
-
-// Conclusive manual deletion has already applied its exact local delta. Only a
-// retained-maximum threshold candidate needs a fresh native inventory afterward.
-func ScheduleRepositoryBucketEvaluation(db *sql.DB, repo models.Repository) bool {
-	snapshots, err := database.ListMetadataSnapshots(db, repo.ID)
-	if err != nil {
-		return false
-	}
-	current, err := database.MetadataBucketCount(context.Background(), db, repo.ID)
-	if err != nil {
-		return false
-	}
-	if !database.MetadataBucketResizeRequired(current, database.RequiredMetadataBucketCount(snapshots, current)) {
-		return false
-	}
-	return scheduleRepositorySync(db, syncRequest{repository: repo, intent: intentHeaders, bypassEntryCooldown: true, bucketCandidateOnly: true}, true)
+	log.Printf("metadata refresh for %s (%s): new snapshot contents are grouped into %d buckets (was %d)", repo.Name, repo.ID, required, current)
+	return nil
 }

@@ -201,8 +201,12 @@ type BackupOptions struct {
 	SkipNoBackupFolders bool
 	SkipCacheDirFolders bool
 	SkipMarkerFileName  string
-	Verify              bool
-	Settings            models.EngineJobSettings
+	// SkipCloudOnlyFiles asks Restic to leave out files that are stored only
+	// in the cloud instead of downloading them. Kopia has no such setting and
+	// ignores it.
+	SkipCloudOnlyFiles bool
+	Verify             bool
+	Settings           models.EngineJobSettings
 	// FullSourceRead asks the engine to read every source file instead of
 	// trusting metadata matches against earlier snapshots. The runner sets it
 	// after the job's source alias changed, and for a new (job, vault) pair
@@ -256,17 +260,36 @@ func ApplyNativeRetention(ctx context.Context, engine Engine, repo models.Reposi
 }
 
 type RestoreOptions struct {
-	// Kopia-only request-local naming and presentation. Neither changes native output.
-	KopiaFileNames    *KopiaRestoreFileNames
-	ReportDestination func(string)
-	Destination       string
-	Selection         string
+	Destination string
+	Selection   string
+	// SelectionIsFolder says how the metadata cache lists the selected item.
+	// Restic needs it to tell a folder whose contents go into the destination
+	// from an item that is restored under its own name. False for an item the
+	// cache doesn't list, which is then restored like a file: under its own
+	// name, never as bare contents. Kopia reads the type from the backup itself.
+	SelectionIsFolder bool
+	// DestinationName is the name RestoreNames gave the selected item below
+	// Destination: the subfolder for a folder, the file name for a file. Empty
+	// restores a folder's contents directly into Destination, and lets Kopia
+	// use a file's own name. Restic always uses a file's own name.
+	DestinationName string
+	// ReportDestination tells the caller where an item really went (relative to
+	// Destination, slash-separated) and why, when that isn't what its own name
+	// says. The notice is Replicaro's own text, kept apart from native output.
+	ReportDestination func(relative, notice string)
 	NativeRoot        models.SnapshotSourceRoot
-	// ExactSourceRoot is set only after the restore coordinator has confirmed
-	// that NativeRoot is the sole source root of a managed snapshot, so a whole
-	// restore may target it. NativeRoot by itself is rebuildable cache addressing
-	// and must never be used to narrow a whole-snapshot restore.
-	ExactSourceRoot bool
+	// SoleSourceRoot is set only for a whole restore, after the restore
+	// coordinator has read from the fresh native header that NativeRoot is the
+	// snapshot's only source. Restic then restores that source's contents (or
+	// the single file) instead of its full recorded path. NativeRoot by itself
+	// is rebuildable cache addressing and must never narrow a whole restore.
+	SoleSourceRoot bool
+	// JobBackup is set next to SoleSourceRoot when the fresh native header says
+	// that one of this vault's jobs made the backup. Jobs always back up an
+	// absolute path, so NativeRoot is also the source's place inside the backup.
+	// Without it that is checked first, because it isn't true of every other
+	// Restic backup (see resticLoneSourceType).
+	JobBackup bool
 	// FileRootVersion restores the single file that NativeRoot recorded, to
 	// <Destination>/<its name>, the way a selected file inside a folder is
 	// restored. Selection stays empty: an empty selection otherwise means a

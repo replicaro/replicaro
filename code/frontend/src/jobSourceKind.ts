@@ -22,6 +22,7 @@ export const singleFileSourceFilters = {
 	skipCacheDirFolders: false,
 	skipCustomMarker: false,
 	skipMarkerFileName: "",
+	skipCloudOnlyFiles: false,
 };
 
 // What the new-job form knows about each source it shows: whether it is a
@@ -33,8 +34,8 @@ export const singleFileSourceFilters = {
 // that fails and one that never answers (a dead share) all count as "not a
 // file", so typing and saving a folder job never wait on it, and there is no
 // error text for it. The backend decides what the path is when the job is
-// saved; a file job saved before its answer arrived, with exclude or marker
-// settings, is refused there with the backend's own message.
+// saved; a file job saved before its answer arrived, with exclude, marker or
+// cloud-only settings, is refused there with the backend's own message.
 //
 // Answers are kept per path for as long as the form is open (reset clears
 // them when a new form opens), so a path that was looked up isn't asked again.

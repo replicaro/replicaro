@@ -324,6 +324,12 @@ var (
 	errUnchangedVaultPassword              = errors.New("new vault password must differ from the current password")
 )
 
+// ErrVaultPasswordChangeProfileUnreadable refuses a password change because a
+// part of the vault's recovery profile can't be opened. It doesn't wrap the
+// read error: that one can ask for a reconnect of this computer, while the part
+// may be another computer's and this vault keeps working here.
+var ErrVaultPasswordChangeProfileUnreadable = errors.New("The vault encryption password was not changed. Replicaro couldn't open part of the vault's recovery profile, and that part may belong to another computer. On each computer that uses this vault, open Replicaro and reconnect to the vault if asked. Then try again.")
+
 func ChangeVaultPassword(ctx context.Context, db *sql.DB, repositoryID, candidate string, lock VaultLock) (VaultPasswordChangeResult, error) {
 	if err := models.ValidateVaultPassword(candidate); err != nil {
 		return VaultPasswordChangeResult{}, err
@@ -381,6 +387,16 @@ func ChangeVaultPassword(ctx context.Context, db *sql.DB, repositoryID, candidat
 		return VaultPasswordChangeResult{}, err
 	}
 	operationUUID := uuid.NewString()
+	// The change rewrites every part of the recovery profile, those of the
+	// other computers included. A part that doesn't open would stop it only
+	// after the change is saved and has fenced the vault, so every part is read
+	// here first, while there is nothing to undo.
+	if _, err := store.CapturePasswordRotationInventory(ctx, operationUUID, false); err != nil {
+		if vaultprofile.IsRecoveryObjectUnusable(err) {
+			return VaultPasswordChangeResult{}, ErrVaultPasswordChangeProfileUnreadable
+		}
+		return VaultPasswordChangeResult{}, err
+	}
 	operation, err := database.BeginVaultPasswordChange(db, repo.ID, operationUUID, candidate)
 	if err != nil {
 		return VaultPasswordChangeResult{}, err
@@ -1104,13 +1120,30 @@ func RecordVaultPasswordChangeBlocking(db *sql.DB, operationID, repositoryID str
 	if !errors.Is(database.RequireNoPrecommitVaultPasswordChange(db, repositoryID), database.ErrVaultPasswordChangeRecoveryRequired) {
 		return
 	}
+	recordVaultPasswordChangeStep(db, operationID, VaultPasswordChangeBlockingStep, VaultPasswordChangeBlockingText)
+}
+
+// VaultPasswordChangeProfileStep is the operation step of a password change
+// refused with ErrVaultPasswordChangeProfileUnreadable. The UI recognizes the
+// refusal by it and shows its own translated text.
+const VaultPasswordChangeProfileStep = "vault_password_profile_unreadable"
+
+// RecordVaultPasswordChangeProfileUnreadable records that step when err is that
+// refusal. Like above, a failure to record it is only logged.
+func RecordVaultPasswordChangeProfileUnreadable(db *sql.DB, operationID string, err error) {
+	if errors.Is(err, ErrVaultPasswordChangeProfileUnreadable) {
+		recordVaultPasswordChangeStep(db, operationID, VaultPasswordChangeProfileStep, err.Error())
+	}
+}
+
+func recordVaultPasswordChangeStep(db *sql.DB, operationID, kind, text string) {
 	now := time.Now()
-	if err := database.StartOperationStep(db, operationID, "orchestration", VaultPasswordChangeBlockingStep, now); err != nil {
-		log.Printf("record blocked vault for password change operation %s: %v", operationID, err)
+	if err := database.StartOperationStep(db, operationID, "orchestration", kind, now); err != nil {
+		log.Printf("record %s for password change operation %s: %v", kind, operationID, err)
 		return
 	}
-	if err := database.FinishOperationStep(db, operationID, VaultPasswordChangeBlockingStep, "failed", VaultPasswordChangeBlockingText, now); err != nil {
-		log.Printf("record blocked vault for password change operation %s: %v", operationID, err)
+	if err := database.FinishOperationStep(db, operationID, kind, "failed", text, now); err != nil {
+		log.Printf("record %s for password change operation %s: %v", kind, operationID, err)
 	}
 }
 

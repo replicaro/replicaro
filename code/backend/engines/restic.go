@@ -118,6 +118,39 @@ func (e *resticEngine) unlock(ctx context.Context, repo models.Repository) (outp
 	out, err := e.runRepo(ctx, repo, []string{"unlock"}, command.NoTotalDeadline)
 	return out, err
 }
+
+// resticCloudOnlyArgs is the backup flag for a job that skips cloud-only
+// files, on the given operating system.
+//
+// Restic registers --exclude-cloud-files only in its Windows and macOS builds;
+// the Linux build stops with "unknown flag" and saves nothing. A job saved
+// with the option on can still end up on Linux or in Docker (a recovered
+// profile, a copied database), and it must back up normally there, so the flag
+// is left out instead of refusing the run.
+//
+// Restic decides which files count by one mark per system:
+// FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS on Windows and the "dataless" flag on
+// macOS. It doesn't look at where a file is stored, so a file the app has
+// already downloaded is backed up like any other. It applies the same check to
+// folders, so a folder that carries the mark is left out with everything in it,
+// downloaded files included. Whether a sync app marks folders is not known.
+//
+// Not every app's files carry the Windows attribute. Restic users report (issue
+// 4704, pull request 22231; not reproduced here) that Dropbox's online-only
+// files show up as irregular files instead. Restic then neither downloads nor
+// backs them up and reports `unsupported file type "irregular"` for each one,
+// with this flag or without it, so the backup ends with issues.
+//
+// Restic's changelog says the option can prevent downloads from macOS 14 on; on
+// macOS 13 the files are still downloaded. Like all of Restic's file rules, it
+// doesn't apply to a source that is itself a file.
+func resticCloudOnlyArgs(skip bool, goos string) []string {
+	if skip && (goos == "windows" || goos == "darwin") {
+		return []string{"--exclude-cloud-files"}
+	}
+	return nil
+}
+
 func (e *resticEngine) Backup(ctx context.Context, repo models.Repository, source string, options BackupOptions) (snapshot models.Snapshot, output string, err error) {
 	extra, err := normalizedOptions(options.Settings)
 	if err != nil {
@@ -165,6 +198,7 @@ func (e *resticEngine) Backup(ctx context.Context, repo models.Repository, sourc
 		// "name:header" as a name plus a required first line)
 		args = append(args, "--exclude-if-present", options.SkipMarkerFileName)
 	}
+	args = append(args, resticCloudOnlyArgs(options.SkipCloudOnlyFiles, runtime.GOOS)...)
 	args = append(args, extra...)
 	args = append(args, source)
 	capture, out, runErr := e.runRepoCommandCaptured(ctx, repo, nil, args, command.NoTotalDeadline)
@@ -608,52 +642,19 @@ func (e *resticEngine) Restore(ctx context.Context, repo models.Repository, id s
 	if options.OriginalLocation {
 		return "", fmt.Errorf("restic original-location restore is unsupported")
 	}
-	restoreID := id
+	layout, err := e.restoreLayout(ctx, repo, id, selection, options)
+	if err != nil {
+		return "", resticPreparationFailure(err)
+	}
 	// --json is how a partly failed restore is recognised. Restic carries on
 	// past files it cannot write and ends with exit code 1, but so does every
 	// fatal failure; only the structured records (per-file errors, the summary
 	// and "There were N errors") tell them apart. See
 	// resticRestoreCompletedWithErrors before removing it or reading the text
 	// output instead.
-	args := []string{"restore", "--json"}
-	if options.FileRootVersion {
-		if selection != "" {
-			return "", resticPreparationFailure(fmt.Errorf("restic file version restore cannot also select a path"))
-		}
-		parent, name, rootErr := resticFileRootParentAndName(options.NativeRoot.Path)
-		if rootErr != nil {
-			return "", resticPreparationFailure(rootErr)
-		}
-		restoreID, rootErr = resticRestoreSnapshotID(id, parent)
-		if rootErr != nil {
-			return "", resticPreparationFailure(rootErr)
-		}
-		args = append(args, restoreID, "--target", options.Destination, "--include", resticLiteralIncludePath(name))
-	} else if selection != "" {
-		source := options.NativeRoot.Path
-		if source == "" {
-			return "", resticPreparationFailure(fmt.Errorf("restic selected restore requires an exact native source root"))
-		}
-		var sourceErr error
-		restoreID, sourceErr = resticRestoreSnapshotID(id, source)
-		if sourceErr != nil {
-			return "", resticPreparationFailure(sourceErr)
-		}
-		args = append(args, restoreID, "--target", options.Destination, "--include", resticLiteralIncludePath(selection))
-	} else if options.ExactSourceRoot {
-		if options.NativeRoot.Path == "" {
-			return "", resticPreparationFailure(fmt.Errorf("restic exact-source restore requires an authoritative native source root"))
-		}
-		if !strings.HasPrefix(options.NativeRoot.Path, `\\`) {
-			return "", resticPreparationFailure(fmt.Errorf("restic exact-source restore requires a Windows UNC source root"))
-		}
-		restoreID, err = resticRestoreSnapshotID(id, options.NativeRoot.Path)
-		if err != nil {
-			return "", resticPreparationFailure(err)
-		}
-		args = append(args, restoreID, "--target", options.Destination)
-	} else {
-		args = append(args, restoreID, "--target", options.Destination)
+	args := []string{"restore", "--json", layout.selector, "--target", layout.target}
+	if layout.include != "" {
+		args = append(args, "--include", resticLiteralIncludePath(layout.include))
 	}
 	switch options.ConflictMode {
 	case "always":
@@ -673,6 +674,292 @@ func (e *resticEngine) Restore(ctx context.Context, repo models.Repository, id s
 		}
 	}
 	return out, err
+}
+
+// resticRestoreLayout is the part of a restore command that decides what lands
+// where: restic restore <selector> --target <target> [--include <include>].
+type resticRestoreLayout struct{ selector, target, include string }
+
+// restoreLayout chooses the layout of a restore before anything is written.
+//
+// Restic recreates every folder between the tree it is pointed at and the
+// restored files. Pointed at the snapshot, or at the source of a selected item,
+// that is the full recorded path (<destination>/home/me/photos/...), which is
+// rarely what somebody restoring one folder wants and not what Kopia does. So
+// the restore is pointed as deep as possible: at the folder itself, whose
+// contents then land directly in the target, or at the folder that holds the
+// item, with the item as the only include. Both are Restic's own
+// <snapshot>:<subfolder> form; Replicaro never moves what Restic wrote.
+//
+// Which of the two a folder gets matters for more than its place: Restic
+// restores the owner, permissions and dates of everything below the tree it is
+// pointed at, but not of that tree's own folder, because it doesn't see the
+// target as part of the backup. So a folder that gets a subfolder under its own
+// name is restored as an include of its parent and keeps those attributes. A
+// folder that must be called something else (photos_1, or a name made valid for
+// Windows) can only be the tree itself, and its new folder then has the
+// attributes Restic creates folders with. The same goes for a destination that
+// receives a folder's contents.
+//
+// That form needs the subfolder to exist in the backup under the recorded path.
+// It doesn't always: an unmanaged backup made with a relative path
+// (restic backup docs) records the absolute source but stores the tree from
+// "docs" on. "restic cat tree" answers that first. When it can't confirm the
+// subfolder, the full-path layout is used, which works for every backup, and
+// the operation says so. A cancelled check ends the restore, and so does a
+// vault that can't be opened. After the restore command has started, its result
+// stands: a second attempt with the other layout would mix two layouts in one
+// destination.
+func (e *resticEngine) restoreLayout(ctx context.Context, repo models.Repository, id, selection string, options RestoreOptions) (resticRestoreLayout, error) {
+	target := options.Destination
+	switch {
+	case options.FileRootVersion:
+		// The single file of a source, confirmed by the metadata cache. There is
+		// no other layout to fall back to here, so there is nothing to check.
+		if selection != "" {
+			return resticRestoreLayout{}, fmt.Errorf("restic file version restore cannot also select a path")
+		}
+		parent, name, err := resticFileRootParentAndName(options.NativeRoot.Path)
+		if err != nil {
+			return resticRestoreLayout{}, err
+		}
+		selector, err := resticRestoreSnapshotID(id, parent)
+		return resticRestoreLayout{selector, target, name}, err
+
+	case selection != "":
+		if options.NativeRoot.Path == "" {
+			return resticRestoreLayout{}, fmt.Errorf("restic selected restore requires an exact native source root")
+		}
+		root, err := resticSnapshotTreePath(options.NativeRoot.Path)
+		if err != nil {
+			return resticRestoreLayout{}, err
+		}
+		item := strings.TrimSuffix(root, "/") + "/" + selection
+		index := strings.LastIndexByte(item, '/')
+		tree, include := item[:index], item[index+1:]
+		subfolder := target
+		if options.SelectionIsFolder && options.DestinationName != "" {
+			// One of several items in the same destination (see RestoreNames).
+			if subfolder, err = restoreDestinationChild(target, options.DestinationName); err != nil {
+				return resticRestoreLayout{}, err
+			}
+		}
+		if options.SelectionIsFolder && options.DestinationName != include {
+			tree, include, target = item, "", subfolder
+			if options.DestinationName != "" {
+				reportChangedFolderName(options, selection, target)
+			}
+		} else if !strings.Contains(selection, "/") {
+			// The item is directly in its source, so both layouts are this one.
+			return resticRestoreLayout{id + ":" + root, target, include}, nil
+		}
+		found, err := e.resticTreeFound(ctx, repo, id+":"+tree, "")
+		if err != nil {
+			return resticRestoreLayout{}, err
+		}
+		if found {
+			return resticRestoreLayout{id + ":" + tree, target, include}, nil
+		}
+		// A folder keeps its own subfolder here too, or the full path of two
+		// items could end in the same place.
+		target = subfolder
+		landed := selection
+		if options.SelectionIsFolder {
+			landed = pathpkg.Join(options.DestinationName, selection)
+		}
+		reportResticFullPath(options, landed, tree)
+		return resticRestoreLayout{id + ":" + root, target, selection}, nil
+
+	case options.SoleSourceRoot:
+		if options.NativeRoot.Path == "" {
+			return resticRestoreLayout{}, fmt.Errorf("restic single-source restore requires an authoritative native source root")
+		}
+		// The full-path layout of a Windows network folder needs a folder named
+		// \\server\share, which Windows can't create. A job's backup of one is
+		// therefore always restored from the source itself, also when the checks
+		// below can't confirm it.
+		uncJob := options.JobBackup && strings.HasPrefix(options.NativeRoot.Path, `\\`)
+		root, rootErr := resticSnapshotTreePath(options.NativeRoot.Path)
+		if rootErr == nil && !options.JobBackup {
+			kind, err := e.resticLoneSourceType(ctx, repo, id, root)
+			if err != nil {
+				return resticRestoreLayout{}, err
+			}
+			if kind == "dir" {
+				return resticRestoreLayout{id + ":" + root, target, ""}, nil
+			}
+			if parent, name, err := resticFileRootParentAndName(options.NativeRoot.Path); kind == "file" && err == nil {
+				selector, err := resticRestoreSnapshotID(id, parent)
+				return resticRestoreLayout{selector, target, name}, err
+			}
+			reportResticFullPath(options, "", options.NativeRoot.Path)
+			return resticRestoreLayout{id, target, ""}, nil
+		}
+		if rootErr == nil {
+			found, err := e.resticTreeFound(ctx, repo, id+":"+root, "")
+			if err != nil {
+				return resticRestoreLayout{}, err
+			}
+			if found {
+				return resticRestoreLayout{id + ":" + root, target, ""}, nil
+			}
+		} else if uncJob {
+			return resticRestoreLayout{}, rootErr
+		}
+		// Not a folder in the backup. The source may be a single file, which
+		// Restic can only restore from the folder that holds it. The folder
+		// existing isn't enough here: an include that matches nothing restores
+		// nothing and still exits 0, so the file itself has to be listed in it.
+		if parent, name, err := resticFileRootParentAndName(options.NativeRoot.Path); err == nil {
+			selector, err := resticRestoreSnapshotID(id, parent)
+			if err != nil {
+				return resticRestoreLayout{}, err
+			}
+			found, err := e.resticTreeFound(ctx, repo, selector, name)
+			if err != nil {
+				return resticRestoreLayout{}, err
+			}
+			if found {
+				return resticRestoreLayout{selector, target, name}, nil
+			}
+		}
+		if uncJob {
+			return resticRestoreLayout{id + ":" + root, target, ""}, nil
+		}
+		reportResticFullPath(options, "", options.NativeRoot.Path)
+	}
+	// The whole snapshot: several sources keep their full paths, because those
+	// are what tells them apart below one destination.
+	return resticRestoreLayout{id, target, ""}, nil
+}
+
+func reportResticFullPath(options RestoreOptions, relative, item string) {
+	if options.ReportDestination != nil {
+		options.ReportDestination(relative, fmt.Sprintf("Replicaro restore layout: %q could not be restored on its own from this backup, so the folder layout stored in the backup is kept.", item))
+	}
+}
+
+// resticLoneSourceType returns the type ("dir" or "file") of a whole backup's
+// only source, and "" unless everything in the backup is that source.
+//
+// It is for backups Replicaro's own jobs didn't make. Their recorded source is
+// absolute even when the backup was made with a relative path, while the files
+// are stored from the relative path on, and then the recorded path can exist in
+// the backup and mean something else. "cd /mnt && restic backup ." records /mnt
+// and stores the contents of /mnt at the top. If there is a folder /mnt/mnt, it
+// is stored as /mnt, so <snapshot>:/mnt opens that inner folder, and restoring
+// it would leave out every other file and still end in success. Seeing that the
+// path opens is therefore not enough for such a backup.
+//
+// Instead every level above the source, from the top of the backup down, has to
+// hold one node, which is the next element of the recorded path. Then nothing
+// in the backup is outside the source, whatever path it was made with, and
+// restoring only the source can't lose a file. Backups made with an absolute
+// path always look like that. The others keep the stored layout.
+//
+// Don't use this for the backups of Replicaro's jobs: they are always made with
+// the absolute path, and each level costs one Restic command, which has to open
+// the vault first.
+func (e *resticEngine) resticLoneSourceType(ctx context.Context, repo models.Repository, id, root string) (string, error) {
+	kind, above := "dir", ""
+	for _, name := range strings.FieldsFunc(root, func(r rune) bool { return r == '/' }) {
+		var nodes []resticTreeNode
+		selector := id + ":" + above
+		if above == "" {
+			selector += "/"
+		}
+		found, err := e.resticTree(ctx, repo, selector, &nodes)
+		if err != nil {
+			return "", err
+		}
+		if !found || len(nodes) != 1 || !nodes[0].named(name) {
+			return "", nil
+		}
+		kind, above = nodes[0].Type, above+"/"+name
+	}
+	if kind != "dir" && kind != "file" {
+		return "", nil
+	}
+	return kind, nil
+}
+
+// resticTreeNode is one entry of a folder in "restic cat tree" output.
+type resticTreeNode struct {
+	Name string `json:"name"`
+	Type string `json:"type"`
+}
+
+// named compares with a real name. Restic writes node names Go-quoted without
+// the surrounding quotes, on top of the JSON encoding: a name with a double
+// quote reads a\"b here.
+func (node resticTreeNode) named(name string) bool {
+	quoted := strconv.Quote(name)
+	return node.Name == quoted[1:len(quoted)-1]
+}
+
+// resticTreeFound reports whether the backup has the folder that selector
+// (<snapshot>:<path>) names and, when file is set, whether that folder lists a
+// regular file of that name.
+func (e *resticEngine) resticTreeFound(ctx context.Context, repo models.Repository, selector, file string) (bool, error) {
+	if file == "" {
+		return e.resticTree(ctx, repo, selector, nil)
+	}
+	var nodes []resticTreeNode
+	if found, err := e.resticTree(ctx, repo, selector, &nodes); !found {
+		return false, err
+	}
+	for _, node := range nodes {
+		if node.named(file) && node.Type == "file" {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// resticTree runs "restic cat tree" on a folder of the backup, reports whether
+// the backup has that folder, and reads what is in it when nodes is set.
+//
+// Restic exits 1 for a file and for a missing path, and that is the answer
+// "no", as is a listing that can't be read: the caller then uses a layout that
+// needs no such folder. A cancelled restore is an error, and so are the exit
+// codes that say Restic couldn't open the vault at all. Those say nothing about
+// the folder, so they must not change where the files go. The restore ends
+// before it starts, and shows Restic's message, which is the one the restore
+// command itself would have ended with.
+//
+// The output is the folder's listing and can be large, so it is captured to a
+// file like the other listings and never shown in the operation's log.
+func (e *resticEngine) resticTree(ctx context.Context, repo models.Repository, selector string, nodes *[]resticTreeNode) (bool, error) {
+	capture, _, err := e.runRepoCommandCaptured(ctx, repo, nil, []string{"cat", "tree", selector}, command.NoTotalDeadline)
+	if capture != nil {
+		defer capture.Close()
+	}
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	switch code, _ := ResticExitCode(err); code {
+	case ResticExitNoRepository, ResticExitLocked, ResticExitWrongPassword:
+		return false, &userSafeConnectorError{message: err.Error(), cause: err}
+	}
+	if err != nil || nodes == nil {
+		return err == nil, nil
+	}
+	if capture == nil {
+		return false, nil
+	}
+	stdout, err := capture.OpenStdout()
+	if err != nil {
+		return false, nil
+	}
+	defer stdout.Close()
+	var tree struct {
+		Nodes []resticTreeNode `json:"nodes"`
+	}
+	if err := json.NewDecoder(stdout).Decode(&tree); err != nil {
+		return false, nil
+	}
+	*nodes = tree.Nodes
+	return true, nil
 }
 
 func (e *resticEngine) snapshotSource(ctx context.Context, repo models.Repository, id string) (string, string, error) {
@@ -1227,7 +1514,9 @@ func resticFileBackedOutput(args []string) bool {
 	default:
 		// init, unlock, key passwd, and cat config return short control results or a
 		// single repository-config record. They don't list repository content, so
-		// their output stays in memory instead of being staged to a file.
+		// their output stays in memory instead of being staged to a file. "cat
+		// tree" does list content; its only caller, resticTree, always uses
+		// the file-backed capture.
 		return false
 	}
 }

@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -20,6 +22,61 @@ import (
 )
 
 const metadataPageSize = 200
+
+// metadataCacheProblemCodes are the codes of the 409 every route that reads
+// a vault's File History cache answers when the cache can't be used. The
+// page shows its notice for the code; "error" keeps English text for API
+// clients.
+var metadataCacheProblemCodes = map[database.MetadataCacheProblem]struct{ code, message string }{
+	database.MetadataCacheDamaged:         {"metadata_cache_damaged", "the vault's File History cache is damaged"},
+	database.MetadataCacheNewer:           {"metadata_cache_newer", "the vault's File History cache is from a newer version of Replicaro"},
+	database.MetadataCacheOtherConnection: {"metadata_cache_other_connection", "the vault's File History cache belongs to an earlier connection"},
+	database.MetadataCacheUpgradeFailed:   {"metadata_cache_upgrade_failed", "the vault's File History cache couldn't be updated"},
+	database.MetadataCacheUnavailable:     {"metadata_cache_unavailable", "the vault's File History cache couldn't be opened"},
+	database.MetadataCacheBlocked:         {"metadata_cache_blocked", "the vault's File History cache couldn't be opened"},
+}
+
+func writeMetadataCacheProblemCode(w http.ResponseWriter, problem database.MetadataCacheProblem) {
+	answer := metadataCacheProblemCodes[problem]
+	writeCodedError(w, http.StatusConflict, answer.code, answer.message)
+}
+
+// writeMetadataCacheProblem answers a request whose read of the vault's File
+// History cache failed because the cache can't be used, and reports whether
+// it did. It is a 409, not a server error, so it adds no error row or
+// dashboard issue per request. An error that didn't come from the cache file
+// (the main database, a refused argument) is left to the caller.
+func writeMetadataCacheProblem(w http.ResponseWriter, writerDB, readDB *sql.DB, repositoryID string, err error) bool {
+	problem := logMetadataCacheProblem(writerDB, readDB, repositoryID, err)
+	if problem == database.MetadataCacheUsable {
+		return false
+	}
+	writeMetadataCacheProblemCode(w, problem)
+	return true
+}
+
+// logMetadataCacheProblem returns what err says about the vault's cache. The
+// technical error goes to the application log and the diagnostic error log
+// once each time the vault's reason changes.
+func logMetadataCacheProblem(writerDB, readDB *sql.DB, repositoryID string, err error) database.MetadataCacheProblem {
+	problem := database.MetadataCacheProblemOf(err)
+	if problem != database.MetadataCacheUsable && database.TakeMetadataCacheProblemReport(readDB, repositoryID, problem) {
+		message := fmt.Sprintf("File History cache of vault %s can't be used (%s): %v", repositoryID, problem, err)
+		log.Print(message)
+		_ = database.LogSupport(writerDB, message)
+	}
+	return problem
+}
+
+// refuseNotedMetadataCacheDamage answers with the damaged notice when a query
+// on this vault's open cache has already run into damage, without reading the
+// cache again. That query can have been a background refresh, so this may be
+// the first answer about the damage and logs it like any other. The note goes
+// away when the cache is deleted or passes the delete's own check, the vault
+// is removed or Replicaro restarts.
+func refuseNotedMetadataCacheDamage(w http.ResponseWriter, writerDB, readDB *sql.DB, repositoryID string) bool {
+	return writeMetadataCacheProblem(w, writerDB, readDB, repositoryID, database.NotedMetadataCacheDamage(readDB, repositoryID))
+}
 
 var deferMetadataSyncForRestore = metadata.DeferRepositorySyncForRestore
 
@@ -37,7 +94,7 @@ func visibleNativeRestoreSnapshot(ctx context.Context, db *sql.DB, repo models.R
 	}
 	for _, snapshot := range snapshots {
 		if snapshot.ID == id {
-			snapshot = models.PresentSnapshot(snapshot, repo.ProfileUUID, knownJobs)
+			snapshot = models.PresentSnapshot(snapshot, repo, knownJobs)
 			if snapshot.Presentation != models.SnapshotPresentationHidden {
 				return snapshot, nil
 			}
@@ -69,7 +126,7 @@ func visibleCachedRestoreSnapshots(ctx context.Context, db *sql.DB, repo models.
 		if !wanted[snapshot.ID] {
 			continue
 		}
-		snapshot = models.PresentSnapshot(snapshot, repo.ProfileUUID, knownJobs)
+		snapshot = models.PresentSnapshot(snapshot, repo, knownJobs)
 		if snapshot.Presentation != models.SnapshotPresentationHidden {
 			visible[snapshot.ID] = snapshot
 		}
@@ -143,10 +200,13 @@ func metadataExpectedRevision(r *http.Request, offset int) (*int64, error) {
 func fileSearch(writerDB, readDB *sql.DB, w http.ResponseWriter, r *http.Request) {
 	authority, err := database.LoadMetadataReadAuthority(r.Context(), readDB, r.URL.Query().Get("id"))
 	if err != nil {
-		writeError(w, http.StatusNotFound, err)
+		writeError(w, lookupFailureStatus(err), err)
 		return
 	}
 	repoModel := models.Repository{ID: authority.RepositoryID, CanonicalIdentity: authority.CanonicalIdentity}
+	if refuseNotedMetadataCacheDamage(w, writerDB, readDB, authority.RepositoryID) {
+		return
+	}
 
 	query := strings.TrimSpace(r.URL.Query().Get("q"))
 	if len(query) < 2 {
@@ -175,6 +235,9 @@ func fileSearch(writerDB, readDB *sql.DB, w http.ResponseWriter, r *http.Request
 			"revision": revision, "offset": offset, "nextOffset": offset, "hasMore": false})
 		return
 	}
+	if writeMetadataCacheProblem(w, writerDB, readDB, authority.RepositoryID, err) {
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -191,10 +254,13 @@ func fileSearch(writerDB, readDB *sql.DB, w http.ResponseWriter, r *http.Request
 func fileBrowse(writerDB, readDB *sql.DB, w http.ResponseWriter, r *http.Request) {
 	authority, err := database.LoadMetadataReadAuthority(r.Context(), readDB, r.URL.Query().Get("id"))
 	if err != nil {
-		writeError(w, http.StatusNotFound, err)
+		writeError(w, lookupFailureStatus(err), err)
 		return
 	}
 	repoModel := models.Repository{ID: authority.RepositoryID, CanonicalIdentity: authority.CanonicalIdentity}
+	if refuseNotedMetadataCacheDamage(w, writerDB, readDB, authority.RepositoryID) {
+		return
+	}
 
 	source := r.URL.Query().Get("source")
 	rawParent := r.URL.Query().Get("parent")
@@ -226,6 +292,9 @@ func fileBrowse(writerDB, readDB *sql.DB, w http.ResponseWriter, r *http.Request
 			"revision": revision, "offset": offset, "nextOffset": offset, "hasMore": false})
 		return
 	}
+	if writeMetadataCacheProblem(w, writerDB, readDB, authority.RepositoryID, err) {
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -242,10 +311,13 @@ func fileBrowse(writerDB, readDB *sql.DB, w http.ResponseWriter, r *http.Request
 func fileHistory(writerDB, readDB *sql.DB, w http.ResponseWriter, r *http.Request) {
 	authority, err := database.LoadMetadataReadAuthority(r.Context(), readDB, r.URL.Query().Get("id"))
 	if err != nil {
-		writeError(w, http.StatusNotFound, err)
+		writeError(w, lookupFailureStatus(err), err)
 		return
 	}
 	repoModel := models.Repository{ID: authority.RepositoryID, CanonicalIdentity: authority.CanonicalIdentity}
+	if refuseNotedMetadataCacheDamage(w, writerDB, readDB, authority.RepositoryID) {
+		return
+	}
 
 	rawPath := r.URL.Query().Get("path")
 	source := r.URL.Query().Get("source")
@@ -276,17 +348,22 @@ func fileHistory(writerDB, readDB *sql.DB, w http.ResponseWriter, r *http.Reques
 	// repeats the file-root check in its own transaction.
 	if path == "" {
 		holdsFile, lookupErr := database.MetadataSourceHoldsFileVersionForAuthority(r.Context(), readDB, authority, source)
-		// While the cache is being rebuilt or closed it cannot say what kind of
-		// source this is, so a single-file source must not be told it needs a
-		// path. The request gets the indexing page that the history read gives
-		// when it cannot open the cache, with no revision or index state. A
-		// folder source asked for with an empty path gets the same answers in
-		// these two states, because nothing here can tell the two kinds apart;
-		// it gets "missing file path" again once the cache can be read. Do not
+		// A cache that is closed, because its vault is being removed, the user
+		// is deleting the cache, or the app is shutting down, cannot say what
+		// kind of source this is, so a single-file source must not be told it
+		// needs a path. The request gets the indexing page that the history
+		// read gives when it cannot open the cache, with no revision or index
+		// state. A folder source asked for with an empty path gets the same
+		// answer then, because nothing here can tell the two kinds apart; it
+		// gets "missing file path" again once the cache can be read. Do not
 		// fold lookup failures into "missing file path": the page would then
-		// show that error for a single-file source during every rebuild.
+		// show that error for a single-file source whenever the cache is
+		// closed.
 		if errors.Is(lookupErr, database.ErrMetadataIndexingUnavailable) {
 			writeIndexing(0, database.MetadataIndexState{})
+			return
+		}
+		if writeMetadataCacheProblem(w, writerDB, readDB, authority.RepositoryID, lookupErr) {
 			return
 		}
 		if lookupErr != nil {
@@ -309,6 +386,9 @@ func fileHistory(writerDB, readDB *sql.DB, w http.ResponseWriter, r *http.Reques
 	}
 	if errors.Is(err, database.ErrMetadataIndexingUnavailable) {
 		writeIndexing(revision, state)
+		return
+	}
+	if writeMetadataCacheProblem(w, writerDB, readDB, authority.RepositoryID, err) {
 		return
 	}
 	if err != nil {
@@ -356,7 +436,7 @@ func displaySizeText(size string) string {
 func retryFileIndex(db *sql.DB, w http.ResponseWriter, r *http.Request) {
 	repoModel, err := repoFromRequest(db, r)
 	if err != nil {
-		writeError(w, http.StatusNotFound, err)
+		writeError(w, lookupFailureStatus(err), err)
 		return
 	}
 	writeJSONStatus(w, http.StatusAccepted, map[string]bool{"admitted": metadata.RetryRepositoryEntries(db, repoModel)})
@@ -382,10 +462,16 @@ func metadataStatusResponse(ctx context.Context, coordinatorDB, readDB *sql.DB, 
 func metadataStatus(writerDB, readDB *sql.DB, w http.ResponseWriter, r *http.Request) {
 	repo, err := repoFromRequest(readDB, r)
 	if err != nil {
-		writeError(w, http.StatusNotFound, err)
+		writeError(w, lookupFailureStatus(err), err)
+		return
+	}
+	if refuseNotedMetadataCacheDamage(w, writerDB, readDB, repo.ID) {
 		return
 	}
 	response, err := metadataStatusResponse(r.Context(), writerDB, readDB, repo)
+	if writeMetadataCacheProblem(w, writerDB, readDB, repo.ID, err) {
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -396,7 +482,7 @@ func metadataStatus(writerDB, readDB *sql.DB, w http.ResponseWriter, r *http.Req
 func prepareMetadata(db, readDB *sql.DB, w http.ResponseWriter, r *http.Request) {
 	repo, err := repoFromRequest(readDB, r)
 	if err != nil {
-		writeError(w, http.StatusNotFound, err)
+		writeError(w, lookupFailureStatus(err), err)
 		return
 	}
 	var request metadataPreparationRequest
@@ -404,10 +490,16 @@ func prepareMetadata(db, readDB *sql.DB, w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
+	if refuseNotedMetadataCacheDamage(w, db, readDB, repo.ID) {
+		return
+	}
 	var admitted bool
 	switch request.Action {
 	case "access":
 		admitted, err = metadata.ScheduleRepositoryAccessWithReader(db, readDB, repo)
+		if writeMetadataCacheProblem(w, db, readDB, repo.ID, err) {
+			return
+		}
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err)
 			return
@@ -421,12 +513,66 @@ func prepareMetadata(db, readDB *sql.DB, w http.ResponseWriter, r *http.Request)
 		return
 	}
 	response, err := metadataStatusResponse(r.Context(), db, readDB, repo)
+	if writeMetadataCacheProblem(w, db, readDB, repo.ID, err) {
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
 	response["admitted"] = admitted
 	writeJSONStatus(w, http.StatusAccepted, response)
+}
+
+// resetMetadataCache is "Delete cache and reindex": it deletes the vault's
+// File History cache when the cache still can't be used and queues the
+// vault's indexing (see metadata.ResetRepositoryCache). It is refused during
+// shutdown and while the vault is being removed, and shutdown or a closed page
+// cancels one that hasn't reached the delete yet. The answer is 200 with
+// "deleted" or "usable" (the cache passed its check and was kept), or a coded
+// 409 when nothing was deleted: the vault is busy, the cache is blocked, or
+// the delete itself failed.
+func resetMetadataCache(db *sql.DB, runtimeManager *operationruntime.Manager, w http.ResponseWriter, r *http.Request) {
+	repo, err := repoFromRequest(db, r)
+	if err != nil {
+		writeError(w, lookupFailureStatus(err), err)
+		return
+	}
+	lifetime, done, err := runtimeManager.BeginBackground()
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	defer done()
+	if err := database.RequireVaultNotBeingRemoved(db, repo.ID); err != nil {
+		if !writeVaultWorkRefusal(w, err) {
+			writeError(w, http.StatusInternalServerError, err)
+		}
+		return
+	}
+	ctx, stop := context.WithCancel(r.Context())
+	defer stop()
+	defer context.AfterFunc(lifetime, stop)()
+	result, err := metadata.ResetRepositoryCache(ctx, db, repo)
+	var deleteErr *database.MetadataCacheDeleteError
+	switch {
+	case err == nil:
+		writeJSON(w, map[string]string{"result": string(result)})
+	case errors.Is(err, database.ErrMetadataCacheResetBusy):
+		writeCodedError(w, http.StatusConflict, "metadata_cache_reset_busy", database.ErrMetadataCacheResetBusy.Error())
+	case errors.Is(err, database.ErrMetadataCacheResetBlocked):
+		message := fmt.Sprintf("File History cache of vault %s was not deleted: %v", repo.ID, err)
+		log.Print(message)
+		_ = database.LogSupport(db, message)
+		writeMetadataCacheProblemCode(w, database.MetadataCacheBlocked)
+	case errors.As(err, &deleteErr):
+		message := fmt.Sprintf("File History cache of vault %s could not be deleted: %v", repo.ID, err)
+		log.Print(message)
+		_ = database.LogSupport(db, message)
+		writeCodedError(w, http.StatusConflict, "metadata_cache_delete_failed", "the File History cache couldn't be deleted; nothing was deleted")
+	default:
+		writeError(w, http.StatusInternalServerError, err)
+	}
 }
 
 func snapshotIDs(snapshots []models.Snapshot) []string {
@@ -459,10 +605,7 @@ func canonicalRestoreSelectionPath(value string) (string, error) {
 }
 
 // writeRestoreRequestRefusal reports a restore refused before any work was
-// queued, by engines.ValidateRestoreRequest or by restoreSelection's Kopia
-// rules: its folder check, and its destination check for selected files, both
-// done inline there. /api/restore runs the same destination check through
-// refuseKopiaFileIntoMissingDestination. The coded refusals let the UI show
+// queued by engines.ValidateRestoreRequest. The coded refusals let the UI show
 // its own text, and for an invalid name offer to restore the containing
 // folder instead.
 func writeRestoreRequestRefusal(w http.ResponseWriter, err error) {
@@ -471,10 +614,6 @@ func writeRestoreRequestRefusal(w http.ResponseWriter, err error) {
 		writeCodedError(w, http.StatusUnprocessableEntity, "restore_selection_name_invalid", err.Error())
 	case errors.Is(err, engines.ErrRestoreDestinationNotAbsolute):
 		writeCodedError(w, http.StatusBadRequest, "restore_destination_not_absolute", err.Error())
-	case errors.Is(err, engines.ErrKopiaSelectionIncludesFolder):
-		writeCodedError(w, http.StatusUnprocessableEntity, "restore_kopia_folder_selection", err.Error())
-	case errors.Is(err, engines.ErrKopiaSelectedFileDestinationMissing):
-		writeCodedError(w, http.StatusUnprocessableEntity, "restore_kopia_destination_missing", err.Error())
 	case errors.Is(err, engines.ErrUnsupported):
 		writeError(w, http.StatusUnprocessableEntity, err)
 	default:
@@ -486,26 +625,34 @@ func writeRestoreRequestRefusal(w http.ResponseWriter, err error) {
 // metadata cache but its entries are not indexed yet.
 var errSelectionSnapshotNotReady = errors.New("selected snapshot entries are not indexed yet")
 
-// cachedSelectionKinds reports whether the metadata cache, which the
-// selection was made from, lists any selected item as a folder, and whether
-// it lists any as a file. It runs before any work is queued, so a Kopia
-// request that would merge folders (see engines.ErrKopiaSelectionIncludesFolder)
-// or restore a file into a folder that doesn't exist (see
-// engines.ErrKopiaSelectedFileDestinationMissing) is refused with nothing
-// restored.
+// cachedSelectionItem is what the metadata cache, which the selection was made
+// from, knows about one selected item.
+type cachedSelectionItem struct {
+	isDir bool
+	// source is the source File History lists the item under. For a Restic
+	// backup of a job whose source was moved that is the job's original source,
+	// not the path the backup recorded, so two backups of one job count as the
+	// same source here as they do in the UI. Empty when the cache doesn't have
+	// the item's backup or root.
+	source string
+}
+
+// cachedSelectionItems looks up each selected item in the metadata cache.
 //
-// An item whose snapshot is still being indexed can't be checked, and the
-// snapshot may be ready by the time the queued restore runs. The answer then
-// also carries errSelectionSnapshotNotReady, after the other items had their
-// chance to show a folder or a file, and the caller decides what that means
-// for its rule. Any other item the cache cannot place (its snapshot is
-// unknown to the cache, or the root or entry is missing) is left alone: the
-// restore refuses an unknown snapshot or root before any native call, and
-// the Kopia adapter checks the native type before each restore.
-func cachedSelectionKinds(ctx context.Context, db *sql.DB, repositoryID string, items []RestoreSelectionItem) (folder, file bool, err error) {
-	authority, err := database.LoadMetadataReadAuthority(ctx, db, repositoryID)
+// An item whose snapshot is still being indexed makes the answer
+// errSelectionSnapshotNotReady. Any other item the cache can't place counts as
+// a file: the restore refuses an unknown snapshot or root before any native
+// call, Kopia reads the item's type from the backup itself, and Restic
+// restores such an item under its own name, so a folder's contents never land
+// loose among the other items.
+func cachedSelectionItems(ctx context.Context, db *sql.DB, repo models.Repository, items []RestoreSelectionItem) ([]cachedSelectionItem, error) {
+	authority, err := database.LoadMetadataReadAuthority(ctx, db, repo.ID)
 	if err != nil {
-		return false, false, err
+		return nil, err
+	}
+	jobSources, err := database.JobSourcesForRepository(db, repo.ID)
+	if err != nil {
+		return nil, err
 	}
 	type listing struct {
 		snapshot models.Snapshot
@@ -513,11 +660,11 @@ func cachedSelectionKinds(ctx context.Context, db *sql.DB, repositoryID string, 
 		ready    bool
 	}
 	listings := map[string]listing{}
-	notReady := false
-	for _, item := range items {
+	result := make([]cachedSelectionItem, len(items))
+	for index, item := range items {
 		parent := ""
-		if index := strings.LastIndex(item.Path, "/"); index >= 0 {
-			parent = item.Path[:index]
+		if slash := strings.LastIndex(item.Path, "/"); slash >= 0 {
+			parent = item.Path[:slash]
 		}
 		key := item.SnapshotID + "\x00" + parent
 		children, cached := listings[key]
@@ -525,14 +672,14 @@ func cachedSelectionKinds(ctx context.Context, db *sql.DB, repositoryID string, 
 			children.snapshot, children.entries, children.ready, err =
 				database.ReadyMetadataSnapshotEntriesForAuthority(ctx, db, authority, item.SnapshotID, parent)
 			if err != nil {
-				return folder, file, err
+				return nil, err
 			}
 			listings[key] = children
 		}
 		if !children.ready {
 			// A snapshot the cache doesn't know comes back with an empty ID.
 			if children.snapshot.ID != "" {
-				notReady = true
+				return nil, errSelectionSnapshotNotReady
 			}
 			continue
 		}
@@ -540,39 +687,73 @@ func cachedSelectionKinds(ctx context.Context, db *sql.DB, repositoryID string, 
 		if rootErr != nil {
 			continue
 		}
+		result[index].source = database.MetadataGroupingRoot(repo.Engine, repo.ProfileUUID, children.snapshot, jobSources)
+		if result[index].source == "" {
+			result[index].source = root.Path
+		}
 		for _, entry := range children.entries {
 			if entry.Path == item.Path && entry.SourceRoot == root.Path {
-				folder = folder || entry.IsDir
-				file = file || !entry.IsDir
+				result[index].isDir = entry.IsDir
 			}
 		}
 	}
-	if notReady {
-		return folder, file, errSelectionSnapshotNotReady
-	}
-	return folder, file, nil
+	return result, nil
 }
 
-// refuseKopiaFileIntoMissingDestination is the destination rule of
-// restoreSelection for /api/restore's one selected item: a Kopia restore of a
-// selected file into a destination folder that doesn't exist is refused (see
-// engines.ErrKopiaSelectedFileDestinationMissing). When the cache can't tell
-// yet, the request goes on and the Kopia adapter checks again before it
-// restores the file. It reports whether it wrote a response.
-func refuseKopiaFileIntoMissingDestination(w http.ResponseWriter, r *http.Request, db *sql.DB, repositoryID, destination string, items []RestoreSelectionItem) bool {
-	if !engines.RestoreDestinationMissing(destination) {
-		return false
-	}
-	_, file, err := cachedSelectionKinds(r.Context(), db, repositoryID, items)
-	if file {
-		writeRestoreRequestRefusal(w, engines.ErrKopiaSelectedFileDestinationMissing)
-		return true
-	}
-	if err != nil && !errors.Is(err, errSelectionSnapshotNotReady) && !errors.Is(err, database.ErrMetadataIndexingUnavailable) {
-		writeError(w, http.StatusInternalServerError, err)
-		return true
+// selectionOverlaps reports whether two items of the same source are the same
+// item or one inside the other. Restoring both would write the same files
+// twice. Items of different sources may have the same paths;
+// engines.RestoreNames keeps those apart in the destination. An item whose
+// source isn't known counts as belonging to any source.
+func selectionOverlaps(items []RestoreSelectionItem, cached []cachedSelectionItem) bool {
+	for left := range items {
+		for right := left + 1; right < len(items); right++ {
+			if cached[left].source != cached[right].source && cached[left].source != "" && cached[right].source != "" {
+				continue
+			}
+			leftPath, rightPath := items[left].Path, items[right].Path
+			if leftPath == rightPath || strings.HasPrefix(leftPath, rightPath+"/") || strings.HasPrefix(rightPath, leftPath+"/") {
+				return true
+			}
+		}
 	}
 	return false
+}
+
+// selectionRestoreNames applies engines.RestoreNames to a request. Its only
+// error is the refusal of two Restic files with one name, worded for the user.
+func selectionRestoreNames(engineID string, items []RestoreSelectionItem, cached []cachedSelectionItem) ([]string, error) {
+	named := make([]engines.RestoreItem, len(items))
+	for index, item := range items {
+		named[index] = engines.RestoreItem{Path: item.Path, IsDir: cached[index].isDir, Destination: item.TargetPath}
+		if item.fileRoot != nil {
+			// A version of a single-file source is named after the file its
+			// backup recorded, which is also the name File History shows. Kopia
+			// can hold another name in the backup's root entry after a job's
+			// source was moved to a differently named file.
+			named[index].Path = database.MetadataFileRootName(item.fileRoot.Path)
+		}
+	}
+	names, err := engines.RestoreNames(engineID, runtime.GOOS, named)
+	var conflict *engines.RestoreNameConflict
+	if errors.As(err, &conflict) {
+		return nil, fmt.Errorf("Restic can't restore files with the same name into the same destination, because one would overwrite or skip the other: %s and %s. Choose a different destination for each file with \"One destination per item\", or restore them separately.",
+			selectionDisplayPath(items[conflict.First], cached[conflict.First]), selectionDisplayPath(items[conflict.Second], cached[conflict.Second]))
+	}
+	return names, err
+}
+
+// selectionDisplayPath is an item's full original path as File History shows
+// it: the source, then the path below it in the source's own path style.
+func selectionDisplayPath(item RestoreSelectionItem, cached cachedSelectionItem) string {
+	if item.fileRoot != nil {
+		return item.fileRoot.Path
+	}
+	windows := strings.HasPrefix(cached.source, `\\`) || len(cached.source) > 2 && cached.source[1] == ':' && cached.source[0] != '/'
+	if windows && !strings.Contains(item.Path, `\`) {
+		return strings.TrimSuffix(cached.source, `\`) + `\` + strings.ReplaceAll(item.Path, "/", `\`)
+	}
+	return strings.TrimSuffix(cached.source, "/") + "/" + item.Path
 }
 
 // confirmFileRootVersions accepts each empty-path item only when the metadata
@@ -603,6 +784,9 @@ func confirmFileRootVersions(w http.ResponseWriter, r *http.Request, db *sql.DB,
 	if errors.Is(err, database.ErrMetadataIndexingUnavailable) {
 		return notReady()
 	}
+	if writeMetadataCacheProblem(w, db, db, repositoryID, err) {
+		return false
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return false
@@ -625,6 +809,9 @@ func confirmFileRootVersions(w http.ResponseWriter, r *http.Request, db *sql.DB,
 			}
 			if errors.Is(readyErr, database.ErrMetadataIndexingUnavailable) {
 				return notReady()
+			}
+			if writeMetadataCacheProblem(w, db, db, repositoryID, readyErr) {
+				return false
 			}
 			if readyErr != nil {
 				writeError(w, http.StatusInternalServerError, readyErr)
@@ -649,8 +836,18 @@ func restoreSelection(db *sql.DB, runtimeManager *operationruntime.Manager, w ht
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	if req.RepositoryID == "" || req.TargetPath == "" || len(req.Items) == 0 {
+	ownDestinations := 0
+	for _, item := range req.Items {
+		if item.TargetPath != "" {
+			ownDestinations++
+		}
+	}
+	if req.RepositoryID == "" || len(req.Items) == 0 || req.TargetPath == "" && ownDestinations == 0 {
 		badRequest(w, "repositoryId, targetPath and at least one item are required")
+		return
+	}
+	if ownDestinations != 0 && ownDestinations != len(req.Items) {
+		badRequest(w, "either every restore item or none needs its own targetPath")
 		return
 	}
 	if len(req.Items) > 100 {
@@ -659,7 +856,7 @@ func restoreSelection(db *sql.DB, runtimeManager *operationruntime.Manager, w ht
 	}
 	repoModel, err := repositoryByID(db, req.RepositoryID)
 	if err != nil {
-		writeError(w, http.StatusNotFound, err)
+		writeError(w, lookupFailureStatus(err), err)
 		return
 	}
 	normalized := make([]RestoreSelectionItem, len(req.Items))
@@ -679,7 +876,7 @@ func restoreSelection(db *sql.DB, runtimeManager *operationruntime.Manager, w ht
 		// is always addressed by its exact native root. It stays a candidate
 		// until confirmFileRootVersions has checked the cached entry.
 		if item.Path == "" && snapshotID != "" && strings.TrimSpace(item.NativeRootID) != "" {
-			normalized[index] = RestoreSelectionItem{SnapshotID: snapshotID, NativeRootID: item.NativeRootID}
+			normalized[index] = RestoreSelectionItem{SnapshotID: snapshotID, NativeRootID: item.NativeRootID, TargetPath: item.TargetPath}
 			fileRootCandidates = true
 			continue
 		}
@@ -688,43 +885,10 @@ func restoreSelection(db *sql.DB, runtimeManager *operationruntime.Manager, w ht
 			badRequest(w, "every restore item needs a snapshotId and path")
 			return
 		}
-		normalized[index] = RestoreSelectionItem{SnapshotID: snapshotID, Path: path, NativeRootID: item.NativeRootID}
+		normalized[index] = RestoreSelectionItem{SnapshotID: snapshotID, Path: path, NativeRootID: item.NativeRootID, TargetPath: item.TargetPath}
 	}
 	if fileRootCandidates && !confirmFileRootVersions(w, r, db, repoModel.ID, normalized) {
 		return
-	}
-	// A single-file source's version restores to <destination>/<name>, so for
-	// this check it counts as a top-level item named after the last element of
-	// the version's recorded source. Two same-named single-file sources then
-	// collide like two items with the same path, and a file named docs next to
-	// a selected docs/a.txt is caught as nested. Folder items compare by their
-	// own paths.
-	//
-	// With Restic the recorded name is where the file lands, and without this
-	// check Restic would overwrite or skip the second file and still report
-	// both as restored. A Kopia version backed up through Update job source
-	// from a differently named file records the job's source but lands under
-	// its root entry's name, so the check can refuse a pair that would not
-	// collide; two items that do land on one name are kept apart by Kopia's
-	// request-local destination numbering. The root entry's name is not in
-	// the cache (the engine reads it again at restore), so the check can't use
-	// it.
-	restorePaths := make([]string, len(normalized))
-	for index, item := range normalized {
-		restorePaths[index] = item.Path
-		if item.fileRoot != nil {
-			restorePaths[index] = database.MetadataFileRootName(item.fileRoot.Path)
-		}
-	}
-	for left := 0; left < len(normalized); left++ {
-		leftPath := restorePaths[left]
-		for right := left + 1; right < len(normalized); right++ {
-			rightPath := restorePaths[right]
-			if leftPath == rightPath || strings.HasPrefix(leftPath, rightPath+"/") || strings.HasPrefix(rightPath, leftPath+"/") {
-				badRequest(w, "restore selection contains duplicate or overlapping paths")
-				return
-			}
-		}
 	}
 	manager, engineErr := resolveEngine(repoModel)
 	if engineErr != nil {
@@ -736,7 +900,7 @@ func restoreSelection(db *sql.DB, runtimeManager *operationruntime.Manager, w ht
 		descriptor.ID = manager.ID()
 	}
 	for _, item := range normalized {
-		options := engines.RestoreOptions{Destination: req.TargetPath, Selection: item.Path, FileRootVersion: item.fileRoot != nil, ConflictMode: req.ConflictMode}
+		options := engines.RestoreOptions{Destination: req.destination(item), Selection: item.Path, FileRootVersion: item.fileRoot != nil, ConflictMode: req.ConflictMode}
 		if validationErr := engines.ValidateRestoreRequest(descriptor, options); validationErr != nil {
 			writeRestoreRequestRefusal(w, validationErr)
 			return
@@ -748,36 +912,34 @@ func restoreSelection(db *sql.DB, runtimeManager *operationruntime.Manager, w ht
 			}
 		}
 	}
-	// These rules depend on the whole request and on the cached entry types,
-	// so they sit here rather than in engines.ValidateRestoreRequest, which
-	// checks one item without the database. /api/restore restores one item
-	// and needs only the destination rule.
-	destinationMissing := descriptor.ID == engines.KopiaID && engines.RestoreDestinationMissing(req.TargetPath)
-	if descriptor.ID == engines.KopiaID && (len(normalized) > 1 || destinationMissing) {
-		includesFolder, includesFile, cacheErr := cachedSelectionKinds(r.Context(), db, repoModel.ID, normalized)
-		if len(normalized) > 1 && includesFolder {
-			writeRestoreRequestRefusal(w, engines.ErrKopiaSelectionIncludesFolder)
-			return
-		}
-		if destinationMissing && includesFile {
-			writeRestoreRequestRefusal(w, engines.ErrKopiaSelectedFileDestinationMissing)
-			return
-		}
-		// The cache is briefly unreadable while it is rebuilt, its vault is
-		// removed, or the app shuts down, and a selected snapshot can still be
-		// indexing. That is not a failure of this request: nothing has been
-		// queued or restored, so answer the same retryable 409 that browsing
-		// gives and let the user try again. A single item only needed the
-		// destination rule, which the Kopia adapter checks again, so it goes on.
-		retryable := errors.Is(cacheErr, database.ErrMetadataIndexingUnavailable) || errors.Is(cacheErr, errSelectionSnapshotNotReady)
-		if retryable && len(normalized) > 1 {
-			writeCodedError(w, http.StatusConflict, "metadata_not_ready", "backup data is still being prepared")
-			return
-		}
-		if cacheErr != nil && !retryable {
-			writeError(w, http.StatusInternalServerError, cacheErr)
-			return
-		}
+	// These rules compare the items of one request, using the cached entry
+	// types, so they sit here rather than in engines.ValidateRestoreRequest,
+	// which checks one item without the database. The background run names the
+	// items again from the same data.
+	cached, cacheErr := cachedSelectionItems(r.Context(), db, repoModel, normalized)
+	// The cache is briefly unreadable while the user deletes it, its vault is
+	// removed, or the app shuts down, and a selected snapshot can still be
+	// indexing. That is not a failure of this request: nothing has been queued
+	// or restored, so answer the same retryable 409 that browsing gives and let
+	// the user try again.
+	if errors.Is(cacheErr, database.ErrMetadataIndexingUnavailable) || errors.Is(cacheErr, errSelectionSnapshotNotReady) {
+		writeCodedError(w, http.StatusConflict, "metadata_not_ready", "backup data is still being prepared")
+		return
+	}
+	if writeMetadataCacheProblem(w, db, db, repoModel.ID, cacheErr) {
+		return
+	}
+	if cacheErr != nil {
+		writeError(w, http.StatusInternalServerError, cacheErr)
+		return
+	}
+	if selectionOverlaps(normalized, cached) {
+		badRequest(w, "restore selection contains duplicate or overlapping paths")
+		return
+	}
+	if _, nameErr := selectionRestoreNames(descriptor.ID, normalized, cached); nameErr != nil {
+		writeCodedError(w, http.StatusUnprocessableEntity, "restic_same_name_files", nameErr.Error())
+		return
 	}
 	if refuseWhilePasswordChangeUnfinished(w, db, repoModel.ID) {
 		return
@@ -798,6 +960,14 @@ func restoreSelection(db *sql.DB, runtimeManager *operationruntime.Manager, w ht
 	// the operation's log (read through /api/operations/output) once it
 	// finishes, because the work outlives this request.
 	writeTrackedOperationStarted(w, operationID)
+}
+
+// destination is the folder an item is restored to.
+func (req RestoreSelectionRequest) destination(item RestoreSelectionItem) string {
+	if item.TargetPath != "" {
+		return item.TargetPath
+	}
+	return req.TargetPath
 }
 
 // restoreSelectionInBackground restores each selected item with its own native
@@ -857,13 +1027,15 @@ func restoreSelectionInBackground(op *trackedOperation, repoModel models.Reposit
 	}
 	operationCtx, closeCancelGate := op.ctx, op.closeGate
 
-	var kopiaNames *engines.KopiaRestoreFileNames
-	if manager.ID() == engines.KopiaID {
-		selections := make([]string, 0, len(normalized))
-		for _, item := range normalized {
-			selections = append(selections, item.Path)
-		}
-		kopiaNames = engines.NewKopiaRestoreFileNames(selections)
+	cached, cacheErr := cachedSelectionItems(op.ctx, db, repoModel, normalized)
+	if cacheErr != nil {
+		op.fail(cacheErr)
+		return
+	}
+	names, nameErr := selectionRestoreNames(manager.ID(), normalized, cached)
+	if nameErr != nil {
+		op.fail(nameErr)
+		return
 	}
 	attempted, restored, failed, notAttempted, orchestrationFailed, completedWithIssues := 0, 0, 0, 0, 0, 0
 	results := make([]RestoreSelectionItemResult, 0, len(normalized))
@@ -882,13 +1054,33 @@ func restoreSelectionInBackground(op *trackedOperation, repoModel models.Reposit
 				cancellationInterrupted = true
 			}
 			results = append(results, RestoreSelectionItemResult{
-				SnapshotID: item.SnapshotID, Path: item.Path, Domain: "orchestration", Status: "not_attempted",
+				SnapshotID: item.SnapshotID, Path: item.Path, TargetPath: item.TargetPath, Domain: "orchestration", Status: "not_attempted",
 				Error: reason,
 			})
 			continue
 		}
-		destinationNotice := ""
-		options := engines.RestoreOptions{Destination: req.TargetPath, Selection: item.Path, KopiaFileNames: kopiaNames, ReportDestination: func(notice string) { destinationNotice = notice },
+		destination := req.destination(item)
+		if destinationErr := engines.CreateRestoreDestination(destination); destinationErr != nil {
+			// Only the items that go to this folder fail. The next item can have
+			// another destination, so unlike an engine that can't be prepared
+			// this doesn't stop the request.
+			failed++
+			orchestrationFailed++
+			itemErrors = append(itemErrors, destinationErr)
+			results = append(results, RestoreSelectionItemResult{
+				SnapshotID: item.SnapshotID, Path: item.Path, TargetPath: item.TargetPath, Domain: "orchestration", Status: "failed",
+				Error: engines.ErrRestoreDestinationNotCreated.Error(), NativeStatus: "not_attempted",
+				OrchestrationStatus: "failed", OrchestrationError: destinationErr.Error(),
+			})
+			continue
+		}
+		destinationNotices, destinationRelative := "", names[itemIndex]
+		options := engines.RestoreOptions{Destination: destination, DestinationName: names[itemIndex],
+			Selection: item.Path, SelectionIsFolder: cached[itemIndex].isDir,
+			ReportDestination: func(relative, notice string) {
+				destinationRelative = relative
+				destinationNotices += notice + "\n"
+			},
 			NativeRoot: nativeRoots[itemIndex], FileRootVersion: item.fileRoot != nil, ConflictMode: req.ConflictMode}
 		nativeContext := command.ContextWithFinalCancellationAdmission(operationCtx)
 		output, restoreErr := manager.Restore(nativeContext, repoModel, item.SnapshotID, options)
@@ -910,11 +1102,9 @@ func restoreSelectionInBackground(op *trackedOperation, repoModel models.Reposit
 			closeCancelGate()
 		}
 		result := RestoreSelectionItemResult{
-			SnapshotID: item.SnapshotID, Path: item.Path, Domain: "native", Status: "restored", Output: output,
+			SnapshotID: item.SnapshotID, Path: item.Path, TargetPath: item.TargetPath, DestinationRelative: destinationRelative,
+			Domain: "native", Status: "restored", Output: destinationNotices + output,
 			NativeStatus: "restored", NativeOutput: output,
-		}
-		if destinationNotice != "" {
-			result.Output = destinationNotice + "\n" + output
 		}
 		if engines.RestoreReportedErrors(restoreErr) {
 			// The engine finished this item and reported that some of its files
@@ -994,20 +1184,14 @@ func restoreSelectionInBackground(op *trackedOperation, repoModel models.Reposit
 				orchestrationFailed++
 				result.Domain = "orchestration"
 				result.Status = "not_attempted"
+				// For a preparation failure this is the engine's generic text, or
+				// a reason it considers safe to show, such as a wrong password.
+				result.Error = restoreErr.Error()
 				result.NativeStatus = "not_attempted"
 				result.NativeOutput = ""
 				result.NativeError = ""
 				result.OrchestrationStatus = "failed"
 				result.OrchestrationError = "native engine preparation failed; requested native restore was not started"
-				// Other preparation failures leave the item error empty, but
-				// these refusals are the reason the user has to change the
-				// selection or the destination, so the item carries the text.
-				switch {
-				case errors.Is(restoreErr, engines.ErrKopiaSelectionIncludesFolder):
-					result.Error = engines.ErrKopiaSelectionIncludesFolder.Error()
-				case errors.Is(restoreErr, engines.ErrKopiaSelectedFileDestinationMissing):
-					result.Error = engines.ErrKopiaSelectedFileDestinationMissing.Error()
-				}
 				if ownCancel {
 					cancellationInterrupted = true
 					stopReason = "not attempted because the restore request was cancelled"

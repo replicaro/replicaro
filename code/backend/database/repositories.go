@@ -70,7 +70,9 @@ const repoColumns = `
 	last_maintenance_status, concurrency_mode, auto_unlock, created_at, ecc_overhead_percent,
 	upload_limit_bytes_per_second, download_limit_bytes_per_second,
 	EXISTS (SELECT 1 FROM vault_reconnect_state s
-		WHERE s.repository_id = repositories.id AND s.reconnect_required = 1)`
+		WHERE s.repository_id = repositories.id AND s.reconnect_required = 1),
+	COALESCE((SELECT s.reconnect_reason FROM vault_reconnect_state s
+		WHERE s.repository_id = repositories.id AND s.reconnect_required = 1), '')`
 
 func scanRepo(scan func(dest ...any) error) (models.Repository, error) {
 
@@ -122,6 +124,7 @@ func scanRepo(scan func(dest ...any) error) (models.Repository, error) {
 		&r.UploadLimitBytesPerSecond,
 		&r.DownloadLimitBytesPerSecond,
 		&r.ReconnectRequired,
+		&r.ReconnectReason,
 	)
 	if err != nil {
 		return r, err

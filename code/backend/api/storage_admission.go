@@ -132,10 +132,10 @@ func bindImportedJobSourceStorage(ctx context.Context, job models.BackupJob) (mo
 // failure there.
 //
 // The probe follows the definition's recorded kind, as every first binding
-// does. If an unknown kind turns out to be a file, the definition's exclusion
-// and marker-file settings are cleared here, so the CreateJob that stores the
-// kind also stores them empty: a file job never keeps them (they have no
-// effect on one file, and CreateJob refuses a file job that has them).
+// does. If an unknown kind turns out to be a file, the definition's exclusion,
+// marker-file and cloud-only settings are cleared here, so the CreateJob that
+// stores the kind also stores them empty: a file job never keeps them (they
+// have no effect on one file, and CreateJob refuses a file job that has them).
 // CreateJob then marks the vault profiles and Kopia policy states of the
 // job's vaults, as it does for every new job.
 func firstBindRestoredSource(ctx context.Context, job models.BackupJob) models.BackupJob {
@@ -147,6 +147,7 @@ func firstBindRestoredSource(ctx context.Context, job models.BackupJob) models.B
 	}
 	if job.SourceKind == models.SourceKindUnknown && bound.IsFileSource() {
 		bound.Excludes, bound.SkipNoBackupFolders, bound.SkipCacheDirFolders, bound.SkipMarkerFileName = "", false, false, ""
+		bound.SkipCloudOnlyFiles = false
 	}
 	return bound
 }

@@ -7,15 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/local/replicaro/command"
 	"github.com/local/replicaro/database"
 	"github.com/local/replicaro/engines"
 	"github.com/local/replicaro/kopiapolicy"
-	"github.com/local/replicaro/metadata"
 	"github.com/local/replicaro/models"
 	"github.com/local/replicaro/operationruntime"
 	"github.com/local/replicaro/profilesync"
@@ -209,7 +208,7 @@ func deleteSnapshotInBackground(op *trackedOperation, repoModel models.Repositor
 		op.fail(fmt.Errorf("snapshot visibility could not be freshly classified: %w", err))
 		return
 	}
-	presentation := models.ClassifySnapshotPresentation(*exact, repoModel.ProfileUUID, knownJobs)
+	presentation := models.ClassifySnapshotPresentation(*exact, repoModel, knownJobs)
 	if presentation == models.SnapshotPresentationHidden {
 		op.fail(fmt.Errorf("snapshot belongs to a different vault profile"))
 		return
@@ -321,9 +320,6 @@ func deleteSnapshotInBackground(op *trackedOperation, repoModel models.Repositor
 	op.finishWithCause(status, operationOutput, aggregateErr)
 	unlock()
 	locked = false
-	if nativeSucceeded && cacheErr == nil {
-		metadata.ScheduleRepositoryBucketEvaluation(db, repoModel)
-	}
 }
 
 func restoreSnapshotTitle(snapshotID string) string { return "Restore snapshot: " + snapshotID }
@@ -403,17 +399,35 @@ func restoreInBackground(op *trackedOperation, repoModel models.Repository, req 
 			op.fail(rootErr)
 			return
 		}
+		cached, cacheErr := cachedSelectionItems(op.ctx, db, repoModel, []RestoreSelectionItem{{SnapshotID: req.SnapshotID, Path: req.Path, NativeRootID: req.NativeRootID}})
+		if cacheErr != nil {
+			op.fail(cacheErr)
+			return
+		}
 		restoreOptions.NativeRoot = nativeRoot
-	} else if engine.ID() == engines.ResticID &&
-		visibleSnapshot.Presentation == models.SnapshotPresentationManaged &&
-		len(visibleSnapshot.SourceRoots) == 1 &&
-		strings.HasPrefix(strings.TrimSpace(visibleSnapshot.SourceRoots[0].Path), `\\`) {
-		// Restic archives a Windows UNC volume as a virtual tree component.
-		// Narrowing a whole restore to that component is safe only when the
-		// fresh native header proves this is the sole root of a managed snapshot;
-		// nativeRootId is intentionally ignored for whole-snapshot requests.
+		restoreOptions.SelectionIsFolder = cached[0].isDir
+	} else if engine.ID() == engines.ResticID && len(visibleSnapshot.SourceRoots) == 1 {
+		// Restic restores a backup of one source as that source's contents.
+		// Narrowing a whole restore like this is safe only when the fresh native
+		// header proves this is the snapshot's sole root; nativeRootId is
+		// intentionally ignored for whole-snapshot requests. With several sources
+		// the full recorded paths stay, because they keep the sources apart.
 		restoreOptions.NativeRoot = visibleSnapshot.SourceRoots[0]
-		restoreOptions.ExactSourceRoot = true
+		restoreOptions.SoleSourceRoot = true
+		restoreOptions.JobBackup = visibleSnapshot.Presentation == models.SnapshotPresentationManaged
+	}
+	destinationFolder := restoreOptions.Destination
+	if engine.ID() == engines.KopiaID && req.Path == "" && visibleSnapshot.NativeRootType == "f" {
+		// Kopia restores a whole backup of a single file to the exact path it is
+		// given, so here the destination is the file and not its folder. Clean
+		// comes first because Dir only drops a trailing separator: for
+		// /restore/report.txt/ it returns the file's own path, and a folder
+		// created there would be in the file's way.
+		destinationFolder = filepath.Dir(filepath.Clean(destinationFolder))
+	}
+	if err := engines.CreateRestoreDestination(destinationFolder); err != nil {
+		op.fail(err)
+		return
 	}
 	if stepErr := startOperationStep(db, op.id, "native", "restore", time.Now()); stepErr != nil {
 		op.finish("failed", "persist native restore start: "+stepErr.Error())
@@ -421,8 +435,8 @@ func restoreInBackground(op *trackedOperation, repoModel models.Repository, req 
 	}
 	nativeContext, nativeProcessStarted := command.ContextWithProcessStartTracking(op.ctx)
 	nativeContext = command.ContextWithFinalCancellationAdmission(nativeContext)
-	destinationNotice := ""
-	restoreOptions.ReportDestination = func(notice string) { destinationNotice = notice }
+	destinationNotices := ""
+	restoreOptions.ReportDestination = func(_, notice string) { destinationNotices += "\n" + notice }
 	output, err := engine.Restore(nativeContext, repoModel, req.SnapshotID, restoreOptions)
 	op.closeGate()
 	// Decide from the engine's own result before later Replicaro errors are
@@ -438,11 +452,9 @@ func restoreInBackground(op *trackedOperation, repoModel models.Repository, req 
 		return
 	}
 	status := terminalStatusAfterNative(op.ctx, err, nativeCompleted)
-	if destinationNotice != "" {
-		// Keep the native prefix intact so operation-log finalization can
-		// append only this wrapper notice without duplicating native output.
-		output += "\n" + destinationNotice
-	}
+	// Keep the native prefix intact so operation-log finalization can append
+	// only these wrapper notices without duplicating native output.
+	output += destinationNotices
 	op.finishWithCause(status, combinedOperationOutput(output, err), err)
 }
 

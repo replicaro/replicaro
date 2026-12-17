@@ -24,11 +24,15 @@ import { Modal } from "./ui";
 // for every other job, including an imported job whose kind isn't known yet.
 export function UpdateJobSourceDialog({
 	job,
+	reason,
 	onClose,
 	onSaved,
 	onError,
 }: {
 	job: BackupJob;
+	// Why the dialog opened by itself, when the backend refused something else
+	// because of the job's source. Absent when the user opened it.
+	reason?: string;
 	onClose: () => void;
 	onSaved: (job: BackupJob) => void;
 	onError: (message: string) => void;
@@ -68,8 +72,8 @@ export function UpdateJobSourceDialog({
 				return;
 			}
 			if (result.check) setCheck(result.check);
-		} catch (reason) {
-			if (open.current) onError((reason as Error).message);
+		} catch (error) {
+			if (open.current) onError((error as Error).message);
 		} finally {
 			if (open.current) setBusy(false);
 		}
@@ -81,7 +85,7 @@ export function UpdateJobSourceDialog({
 
 	if (check) {
 		const names = { chosenName: <strong key="chosen">{check.chosenName}</strong>, sourceName: <strong key="source">{check.sourceName}</strong> };
-		const reason = fileSource
+		const warning = fileSource
 			? check.reason === "empty"
 				? t("ui.protect.sourceCheck.fileEmpty")
 				: renderMessage("ui.protect.sourceCheck.fileNameDiffers", names)
@@ -96,7 +100,7 @@ export function UpdateJobSourceDialog({
 					chosen: <strong key="chosen" className="mono"><bdi dir="ltr">{check.chosen}</bdi></strong>,
 					current: <strong key="current" className="mono"><bdi dir="ltr">{check.current}</bdi></strong>,
 				})}</p>
-				<p className="modal-intro">{reason}</p>
+				<p className="modal-intro">{warning}</p>
 				<p className="muted">{fileSource ? t("ui.protect.sourceCheck.fileGuidance") : t("ui.protect.sourceCheck.guidance")}</p>
 				<div className="modal-footer">
 					<button ref={cancelWarning} className="btn" disabled={busy} onClick={close}>{t("ui.pages.protect.cancel")}</button>
@@ -108,6 +112,7 @@ export function UpdateJobSourceDialog({
 
 	return (
 		<Modal title={t("ui.protect.updateJobSource")} onClose={close}>
+			{reason && <p className="inline-error modal-intro" role="alert">{reason}</p>}
 			<fieldset className="modal-workflow-fields" disabled={busy}>
 				<label className="field"><span>{t("ui.pages.protect.source.data")}</span><DirectoryField ariaLabel={t("ui.pages.protect.source.data")} value={path} onChange={setPath} pick={fileSource ? "file" : "folder"} /></label>
 			</fieldset>

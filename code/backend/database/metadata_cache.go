@@ -200,11 +200,12 @@ func repositoryMetadataIndexState(ctx context.Context, reader metadataRowsReader
 	return state, nil
 }
 
-func RepositoryMetadataIndexState(ctx context.Context, db *sql.DB, repositoryID string) (MetadataIndexState, error) {
+func RepositoryMetadataIndexState(ctx context.Context, db *sql.DB, repositoryID string) (_ MetadataIndexState, err error) {
 	handle, authority, release, err := metadataCacheReader(ctx, db, repositoryID)
 	if err != nil {
 		return MetadataIndexState{}, err
 	}
+	defer func() { err = handle.settle(err) }()
 	defer release()
 	tx, err := handle.readers.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -218,11 +219,12 @@ func RepositoryMetadataIndexState(ctx context.Context, db *sql.DB, repositoryID 
 	return state, tx.Commit()
 }
 
-func RepositoryMetadataStatusSnapshot(ctx context.Context, db *sql.DB, repositoryID string) (MetadataIndexState, []string, error) {
+func RepositoryMetadataStatusSnapshot(ctx context.Context, db *sql.DB, repositoryID string) (_ MetadataIndexState, _ []string, err error) {
 	handle, authority, release, err := metadataCacheReader(ctx, db, repositoryID)
 	if err != nil {
 		return MetadataIndexState{}, nil, err
 	}
+	defer func() { err = handle.settle(err) }()
 	defer release()
 	tx, err := handle.readers.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -262,11 +264,12 @@ func RepositoryMetadataStatusSnapshot(ctx context.Context, db *sql.DB, repositor
 
 var repositoryMetadataStatusSnapshotReadBarrier func()
 
-func MarkMetadataRepositoryFailed(db *sql.DB, repositoryID, safeError string, attemptedAt time.Time) error {
+func MarkMetadataRepositoryFailed(db *sql.DB, repositoryID, safeError string, attemptedAt time.Time) (err error) {
 	handle, _, err := metadataCacheWriter(context.Background(), db, repositoryID)
 	if err != nil {
 		return err
 	}
+	defer func() { err = handle.settle(err) }()
 	_, err = handle.writer.Exec(`INSERT INTO metadata_cache_failures(repository_database_id,attempted_at,error)
 		SELECT database_id,?,? FROM repositories WHERE id=?
 		ON CONFLICT(repository_database_id) DO UPDATE SET attempted_at=excluded.attempted_at,error=excluded.error`,
@@ -359,7 +362,7 @@ func SearchReadyMetadataFilesPageForAuthority(ctx context.Context, db *sql.DB, a
 	return items, revision, state, err
 }
 
-func searchReadyMetadataFilesPageForAuthority(ctx context.Context, db *sql.DB, authority MetadataReadAuthority, query string, limit, offset int, expectedRevision *int64, stateOut *MetadataIndexState) ([]models.FileSearchResult, int64, error) {
+func searchReadyMetadataFilesPageForAuthority(ctx context.Context, db *sql.DB, authority MetadataReadAuthority, query string, limit, offset int, expectedRevision *int64, stateOut *MetadataIndexState) (_ []models.FileSearchResult, _ int64, err error) {
 	if limit <= 0 || limit > 201 {
 		limit = 201
 	}
@@ -370,6 +373,7 @@ func searchReadyMetadataFilesPageForAuthority(ctx context.Context, db *sql.DB, a
 	if err != nil {
 		return nil, 0, err
 	}
+	defer func() { err = handle.settle(err) }()
 	defer release()
 	tx, err := handle.readers.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -445,7 +449,7 @@ func BrowseReadyMetadataEntriesPageForAuthority(ctx context.Context, db *sql.DB,
 	return items, revision, state, err
 }
 
-func browseReadyMetadataEntriesPageForAuthority(ctx context.Context, db *sql.DB, authority MetadataReadAuthority, source, parent string, limit, offset int, expectedRevision *int64, stateOut *MetadataIndexState) ([]models.FileBrowseEntry, int64, error) {
+func browseReadyMetadataEntriesPageForAuthority(ctx context.Context, db *sql.DB, authority MetadataReadAuthority, source, parent string, limit, offset int, expectedRevision *int64, stateOut *MetadataIndexState) (_ []models.FileBrowseEntry, _ int64, err error) {
 	if limit <= 0 || limit > 201 {
 		limit = 201
 	}
@@ -456,6 +460,7 @@ func browseReadyMetadataEntriesPageForAuthority(ctx context.Context, db *sql.DB,
 	if err != nil {
 		return nil, 0, err
 	}
+	defer func() { err = handle.settle(err) }()
 	defer release()
 	tx, err := handle.readers.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -561,12 +566,19 @@ const metadataHistoryFileLookupSQL = `SELECT f.file_id,
 // Start from the selected file's blocks before expanding lists and snapshots.
 // Starting from all ready snapshots can multiply a frequently changed file's
 // blocks by its snapshot count rather than following each actual reference.
+//
+// Each entry set's snapshots are looked up by entry set. Left to choose, SQLite
+// takes the (repository, status) index instead and walks every ready snapshot
+// once per entry set, which on a vault with a couple of thousand snapshots
+// costs hundreds of milliseconds per read. The index always exists: an open
+// cache must match the schema exactly.
 const metadataDirectHistorySQL = `SELECT s.snapshot_id,s.timestamp,v.size,v.is_dir,v.mode,r.path,r.native_user,r.native_host,
 		setrow.engine,s.presentation_client_uuid,s.presentation_machine_label,v.mtime,v.object_id
 	FROM metadata_cache_block_entries e INDEXED BY metadata_cache_block_entries_file_version
  CROSS JOIN metadata_cache_block_list_items l ON l.block_id=e.block_id
  CROSS JOIN metadata_cache_entry_sets setrow ON setrow.block_list_id=l.block_list_id
-	CROSS JOIN metadata_cache_snapshots s ON s.entry_set_id=setrow.entry_set_id AND s.repository_database_id=? AND s.status='ready'
+	CROSS JOIN metadata_cache_snapshots s INDEXED BY metadata_cache_snapshots_entry_set
+		ON s.entry_set_id=setrow.entry_set_id AND s.repository_database_id=? AND s.status='ready'
 	JOIN metadata_cache_files f ON f.file_id=e.file_id
 	JOIN metadata_cache_file_versions v ON v.file_version_id=e.file_version_id AND v.file_id=e.file_id
 	JOIN metadata_cache_snapshot_roots r ON r.repository_database_id=s.repository_database_id AND r.snapshot_id=s.snapshot_id AND r.normalized_root=f.root
@@ -617,7 +629,7 @@ func ReadyMetadataFileHistoryWithVersionsForAuthority(ctx context.Context, db *s
 	return items, versions, revision, state, err
 }
 
-func readyMetadataFileHistoryPageForAuthority(ctx context.Context, db *sql.DB, authority MetadataReadAuthority, path, source string, limit, offset int, expectedRevision *int64, stateOut *MetadataIndexState, versionsOut *[]models.FileHistoryVersion) ([]models.FileVersion, int64, error) {
+func readyMetadataFileHistoryPageForAuthority(ctx context.Context, db *sql.DB, authority MetadataReadAuthority, path, source string, limit, offset int, expectedRevision *int64, stateOut *MetadataIndexState, versionsOut *[]models.FileHistoryVersion) (_ []models.FileVersion, _ int64, err error) {
 	if limit <= 0 || limit > 201 {
 		limit = 201
 	}
@@ -631,6 +643,7 @@ func readyMetadataFileHistoryPageForAuthority(ctx context.Context, db *sql.DB, a
 	if err != nil {
 		return nil, 0, err
 	}
+	defer func() { err = handle.settle(err) }()
 	defer release()
 	tx, err := handle.readers.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -897,6 +910,7 @@ func MetadataGenerations(db *sql.DB, repositoryID string) (required, applied int
 	if err != nil {
 		return 0, 0, err
 	}
+	defer func() { err = handle.settle(err) }()
 	defer release()
 	err = handle.readers.QueryRow(`SELECT applied_generation FROM metadata_cache_state WHERE repository_database_id=1`).Scan(&applied)
 	return authority.RequiredGeneration, applied, err
@@ -918,11 +932,12 @@ func advanceAppliedGenerationTx(tx *sql.Tx, repositoryID string, generation int6
 	return count == 1, err
 }
 
-func AcknowledgeMetadataGeneration(db *sql.DB, repositoryID string, generation int64) (bool, error) {
+func AcknowledgeMetadataGeneration(db *sql.DB, repositoryID string, generation int64) (_ bool, err error) {
 	handle, authority, err := metadataCacheWriter(context.Background(), db, repositoryID)
 	if err != nil {
 		return false, err
 	}
+	defer func() { err = handle.settle(err) }()
 	if authority.RequiredGeneration < generation {
 		return false, fmt.Errorf("metadata generation was not reserved")
 	}
@@ -949,11 +964,12 @@ func AcknowledgeMetadataGeneration(db *sql.DB, repositoryID string, generation i
 	return advanced, tx.Commit()
 }
 
-func ApplyMetadataBackupSnapshot(db *sql.DB, repositoryID string, generation int64, snapshot models.Snapshot) error {
+func ApplyMetadataBackupSnapshot(db *sql.DB, repositoryID string, generation int64, snapshot models.Snapshot) (err error) {
 	handle, authority, err := metadataCacheWriter(context.Background(), db, repositoryID)
 	if err != nil {
 		return err
 	}
+	defer func() { err = handle.settle(err) }()
 	if authority.RequiredGeneration < generation {
 		return fmt.Errorf("metadata generation was not reserved")
 	}
@@ -971,11 +987,12 @@ func ApplyMetadataBackupSnapshot(db *sql.DB, repositoryID string, generation int
 	return tx.Commit()
 }
 
-func ApplyMetadataDeletedSnapshots(db *sql.DB, repositoryID string, generation int64, snapshotIDs []string, acknowledge bool) error {
+func ApplyMetadataDeletedSnapshots(db *sql.DB, repositoryID string, generation int64, snapshotIDs []string, acknowledge bool) (err error) {
 	handle, authority, err := metadataCacheWriter(context.Background(), db, repositoryID)
 	if err != nil {
 		return err
 	}
+	defer func() { err = handle.settle(err) }()
 	if authority.RequiredGeneration < generation {
 		return fmt.Errorf("metadata generation was not reserved")
 	}
@@ -1236,7 +1253,7 @@ func MetadataSnapshotReady(db *sql.DB, repositoryID, snapshotID string) (bool, e
 	return ready[snapshotID], err
 }
 
-func ReadyMetadataSnapshotIDsForAuthority(ctx context.Context, db *sql.DB, authority MetadataReadAuthority, snapshotIDs []string) (map[string]bool, error) {
+func ReadyMetadataSnapshotIDsForAuthority(ctx context.Context, db *sql.DB, authority MetadataReadAuthority, snapshotIDs []string) (_ map[string]bool, err error) {
 	ready := map[string]bool{}
 	if len(snapshotIDs) == 0 {
 		return ready, nil
@@ -1245,6 +1262,7 @@ func ReadyMetadataSnapshotIDsForAuthority(ctx context.Context, db *sql.DB, autho
 	if err != nil {
 		return nil, err
 	}
+	defer func() { err = handle.settle(err) }()
 	defer release()
 	tx, err := handle.readers.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -1288,11 +1306,12 @@ func metadataSnapshotReadyInTx(ctx context.Context, tx *sql.Tx, repositoryDataba
 	return ready != 0, err
 }
 
-func EnsureMetadataSnapshotsKnown(db *sql.DB, repositoryID string, snapshots []models.Snapshot) error {
+func EnsureMetadataSnapshotsKnown(db *sql.DB, repositoryID string, snapshots []models.Snapshot) (err error) {
 	handle, _, err := metadataCacheWriter(context.Background(), db, repositoryID)
 	if err != nil {
 		return err
 	}
+	defer func() { err = handle.settle(err) }()
 	tx, err := handle.writer.Begin()
 	if err != nil {
 		return err
@@ -1332,7 +1351,8 @@ func ListMetadataEntries(db *sql.DB, repositoryID, snapshotID, parentPath string
 }
 
 // Snapshot browsing starts with just the selected roots' immediate children,
-// then computes each file's one bucket in the selected snapshot's block list.
+// then computes each file's one bucket in the selected snapshot's block list,
+// by the count that list was grouped by.
 // Expanding every block first would read an entire large snapshot to browse a
 // small folder. Source-root joins preserve the exact native restore address.
 const metadataSnapshotChildrenSelectSQL = `SELECT
@@ -1341,9 +1361,8 @@ const metadataSnapshotChildrenSelectSQL = `SELECT
  FROM metadata_cache_snapshots s
  JOIN metadata_cache_entry_sets setrow ON setrow.entry_set_id=s.entry_set_id
  JOIN metadata_cache_snapshot_roots r ON r.repository_database_id=s.repository_database_id AND r.snapshot_id=s.snapshot_id
- JOIN metadata_cache_state state ON state.repository_database_id=s.repository_database_id
  CROSS JOIN metadata_cache_files f ON f.repository_database_id=s.repository_database_id AND f.root=r.normalized_root AND f.parent_path=?
- CROSS JOIN metadata_cache_block_list_items l ON l.block_list_id=setrow.block_list_id AND l.bucket=f.file_id % state.bucket_count
+ CROSS JOIN metadata_cache_block_list_items l ON l.block_list_id=setrow.block_list_id AND l.bucket=f.file_id % setrow.bucket_count
  CROSS JOIN metadata_cache_block_entries e ON e.block_id=l.block_id AND e.file_id=f.file_id
  JOIN metadata_cache_file_versions v ON v.file_id=f.file_id AND v.file_version_id=e.file_version_id
  WHERE s.repository_database_id=? AND s.snapshot_id=?`
@@ -1383,12 +1402,13 @@ func ReadyMetadataSnapshotRootEntriesPageForAuthority(ctx context.Context, db *s
 	})
 }
 
-func readyMetadataSnapshotEntries(ctx context.Context, db *sql.DB, authority MetadataReadAuthority, snapshotID, parentPath string, listing func(models.Snapshot) (string, []any, bool)) (models.Snapshot, []models.SnapshotEntry, bool, error) {
+func readyMetadataSnapshotEntries(ctx context.Context, db *sql.DB, authority MetadataReadAuthority, snapshotID, parentPath string, listing func(models.Snapshot) (string, []any, bool)) (_ models.Snapshot, _ []models.SnapshotEntry, _ bool, err error) {
 	parentPath = normalizeMetadataPath(parentPath)
 	handle, _, release, err := metadataCacheReaderForAuthority(ctx, db, authority)
 	if err != nil {
 		return models.Snapshot{}, nil, false, err
 	}
+	defer func() { err = handle.settle(err) }()
 	defer release()
 	tx, err := handle.readers.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -1459,7 +1479,7 @@ func ReplaceMetadataSnapshotWithIdentityForRefreshContext(ctx context.Context, d
 	return replaceMetadataSnapshotWithIdentity(ctx, db, repositoryID, snapshot, entries, identity)
 }
 
-func replaceMetadataSnapshotWithIdentity(ctx context.Context, db *sql.DB, repositoryID string, snapshot models.Snapshot, entries []models.SnapshotEntry, identity MetadataEntrySetIdentity) error {
+func replaceMetadataSnapshotWithIdentity(ctx context.Context, db *sql.DB, repositoryID string, snapshot models.Snapshot, entries []models.SnapshotEntry, identity MetadataEntrySetIdentity) (err error) {
 	if err := validateMetadataEntrySetIdentity(identity); err != nil {
 		return err
 	}
@@ -1467,6 +1487,7 @@ func replaceMetadataSnapshotWithIdentity(ctx context.Context, db *sql.DB, reposi
 	if err != nil {
 		return err
 	}
+	defer func() { err = handle.settle(err) }()
 	tx, err := handle.writer.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -1619,10 +1640,9 @@ func insertMetadataEntriesBatchedTxContext(ctx context.Context, tx *sql.Tx, repo
 	if err != nil {
 		return err
 	}
-	// Engine listings label entries with their native root, while entries
-	// regrouped from an existing cached set (bucket rebuild) already carry the
-	// grouping root. Both name the same root of this snapshot, so either is
-	// mapped to the grouping root the header was published with.
+	// Engine listings label entries with their native root; an entry that
+	// already carries the grouping root names the same root of this snapshot.
+	// Either is mapped to the grouping root the header was published with.
 	groupingRootForEntry := make(map[string]string, 2*len(normalizedRoots))
 	for index, root := range normalizedRoots {
 		groupingRootForEntry[root] = root
@@ -1959,7 +1979,7 @@ func ReuseMetadataSnapshotEntrySetForRefreshContext(ctx context.Context, db *sql
 	return reuseMetadataSnapshotEntrySet(ctx, db, repositoryID, snapshot, identity)
 }
 
-func reuseMetadataSnapshotEntrySet(ctx context.Context, db *sql.DB, repositoryID string, snapshot models.Snapshot, identity MetadataEntrySetIdentity) (bool, error) {
+func reuseMetadataSnapshotEntrySet(ctx context.Context, db *sql.DB, repositoryID string, snapshot models.Snapshot, identity MetadataEntrySetIdentity) (_ bool, err error) {
 	if err := validateMetadataEntrySetIdentity(identity); err != nil {
 		return false, err
 	}
@@ -1967,6 +1987,7 @@ func reuseMetadataSnapshotEntrySet(ctx context.Context, db *sql.DB, repositoryID
 	if err != nil {
 		return false, err
 	}
+	defer func() { err = handle.settle(err) }()
 	tx, err := handle.writer.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
@@ -2002,7 +2023,7 @@ func reuseMetadataSnapshotEntrySet(ctx context.Context, db *sql.DB, repositoryID
 	return true, tx.Commit()
 }
 
-func MetadataEntrySetExistsForSnapshot(db *sql.DB, repositoryID string, snapshot models.Snapshot, identity MetadataEntrySetIdentity) (bool, error) {
+func MetadataEntrySetExistsForSnapshot(db *sql.DB, repositoryID string, snapshot models.Snapshot, identity MetadataEntrySetIdentity) (_ bool, err error) {
 	if err := validateMetadataEntrySetIdentity(identity); err != nil {
 		return false, err
 	}
@@ -2014,6 +2035,7 @@ func MetadataEntrySetExistsForSnapshot(db *sql.DB, repositoryID string, snapshot
 	if err != nil {
 		return false, err
 	}
+	defer func() { err = handle.settle(err) }()
 	defer release()
 	var exists int
 	err = handle.readers.QueryRow(`SELECT EXISTS(SELECT 1 FROM metadata_cache_entry_sets setrow
@@ -2035,11 +2057,12 @@ func MarkMetadataSnapshotFailedForRefresh(db *sql.DB, repositoryID string, snaps
 	return markMetadataSnapshotFailedAt(db, repositoryID, snapshot, indexErr, time.Now())
 }
 
-func markMetadataSnapshotFailedAt(db *sql.DB, repositoryID string, snapshot models.Snapshot, indexErr error, attemptedAt time.Time) error {
+func markMetadataSnapshotFailedAt(db *sql.DB, repositoryID string, snapshot models.Snapshot, indexErr error, attemptedAt time.Time) (err error) {
 	handle, _, err := metadataCacheWriter(context.Background(), db, repositoryID)
 	if err != nil {
 		return err
 	}
+	defer func() { err = handle.settle(err) }()
 	tx, err := handle.writer.Begin()
 	if err != nil {
 		return err
@@ -2058,11 +2081,12 @@ func markMetadataSnapshotFailedAt(db *sql.DB, repositoryID string, snapshot mode
 	return tx.Commit()
 }
 
-func RemoveMetadataSnapshotsNotIn(db *sql.DB, repositoryID string, snapshotIDs []string) error {
+func RemoveMetadataSnapshotsNotIn(db *sql.DB, repositoryID string, snapshotIDs []string) (err error) {
 	handle, _, err := metadataCacheWriter(context.Background(), db, repositoryID)
 	if err != nil {
 		return err
 	}
+	defer func() { err = handle.settle(err) }()
 	tx, err := handle.writer.Begin()
 	if err != nil {
 		return err
@@ -2098,11 +2122,12 @@ func RemoveMetadataSnapshotsNotIn(db *sql.DB, repositoryID string, snapshotIDs [
 	return tx.Commit()
 }
 
-func MetadataRevision(db *sql.DB, repositoryID string) (int64, error) {
+func MetadataRevision(db *sql.DB, repositoryID string) (_ int64, err error) {
 	handle, _, release, err := metadataCacheReader(context.Background(), db, repositoryID)
 	if err != nil {
 		return 0, err
 	}
+	defer func() { err = handle.settle(err) }()
 	defer release()
 	tx, err := handle.readers.Begin()
 	if err != nil {
@@ -2133,11 +2158,12 @@ func stageMetadataSnapshotIDs(ctx context.Context, tx *sql.Tx, snapshotIDs []str
 	return insertMetadataTempRows(ctx, tx, `INSERT OR IGNORE INTO replicaro_snapshot_ids(snapshot_id) VALUES `, `(?)`, 1, rows)
 }
 
-func MetadataLastReconciled(db *sql.DB, repositoryID string) (string, error) {
+func MetadataLastReconciled(db *sql.DB, repositoryID string) (_ string, err error) {
 	handle, _, release, err := metadataCacheReader(context.Background(), db, repositoryID)
 	if err != nil {
 		return "", err
 	}
+	defer func() { err = handle.settle(err) }()
 	defer release()
 	var value string
 	err = handle.readers.QueryRow(`SELECT COALESCE(st.last_reconciled,'') FROM repositories r
@@ -2153,11 +2179,12 @@ func ListMetadataSnapshots(db *sql.DB, repositoryID string) ([]models.Snapshot, 
 	return ListMetadataSnapshotsForAuthority(context.Background(), db, authority)
 }
 
-func ListMetadataSnapshotsForAuthority(ctx context.Context, db *sql.DB, authority MetadataReadAuthority) ([]models.Snapshot, error) {
+func ListMetadataSnapshotsForAuthority(ctx context.Context, db *sql.DB, authority MetadataReadAuthority) (_ []models.Snapshot, err error) {
 	handle, _, release, err := metadataCacheReaderForAuthority(ctx, db, authority)
 	if err != nil {
 		return nil, err
 	}
+	defer func() { err = handle.settle(err) }()
 	defer release()
 	tx, err := handle.readers.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -2175,7 +2202,7 @@ func ListMetadataSnapshotsForAuthority(ctx context.Context, db *sql.DB, authorit
 	return result, tx.Commit()
 }
 
-func ReadyMetadataSnapshotsForAuthority(ctx context.Context, db *sql.DB, authority MetadataReadAuthority, snapshotIDs []string) ([]models.Snapshot, error) {
+func ReadyMetadataSnapshotsForAuthority(ctx context.Context, db *sql.DB, authority MetadataReadAuthority, snapshotIDs []string) (_ []models.Snapshot, err error) {
 	if len(snapshotIDs) == 0 {
 		return []models.Snapshot{}, nil
 	}
@@ -2183,6 +2210,7 @@ func ReadyMetadataSnapshotsForAuthority(ctx context.Context, db *sql.DB, authori
 	if err != nil {
 		return nil, err
 	}
+	defer func() { err = handle.settle(err) }()
 	defer release()
 	tx, err := handle.readers.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -2249,12 +2277,13 @@ func listMetadataSnapshotsTx(ctx context.Context, tx *sql.Tx, repositoryDatabase
 	return result, nil
 }
 
-func MetadataSnapshotsNeedingIndex(db *sql.DB, repositoryID string, now time.Time, bypassCooldown bool) ([]models.Snapshot, error) {
+func MetadataSnapshotsNeedingIndex(db *sql.DB, repositoryID string, now time.Time, bypassCooldown bool) (_ []models.Snapshot, err error) {
 	cutoff := now.UTC().Add(-MetadataFailureRetryCooldown).Format(time.RFC3339)
 	handle, _, release, err := metadataCacheReader(context.Background(), db, repositoryID)
 	if err != nil {
 		return nil, err
 	}
+	defer func() { err = handle.settle(err) }()
 	defer release()
 	db = handle.readers
 	rows, err := db.Query(`SELECT s.snapshot_id,s.timestamp,s.size,s.duration,s.source,s.marker_status,s.marker_profile_uuid,s.marker_job_uuid,
@@ -2385,11 +2414,12 @@ func ReconcileMetadataSnapshotHeadersCompleteForRefreshGenerationContext(ctx con
 	return reconcileMetadataSnapshotHeadersComplete(ctx, db, repositoryID, snapshots, at, observedGeneration, true)
 }
 
-func reconcileMetadataSnapshotHeadersComplete(ctx context.Context, db *sql.DB, repositoryID string, snapshots []models.Snapshot, at time.Time, observedGeneration int64, reserveDetectedChange bool) (int64, bool, error) {
+func reconcileMetadataSnapshotHeadersComplete(ctx context.Context, db *sql.DB, repositoryID string, snapshots []models.Snapshot, at time.Time, observedGeneration int64, reserveDetectedChange bool) (_ int64, _ bool, err error) {
 	handle, authority, err := metadataCacheWriter(ctx, db, repositoryID)
 	if err != nil {
 		return observedGeneration, false, err
 	}
+	defer func() { err = handle.settle(err) }()
 	tx, err := handle.writer.BeginTx(ctx, nil)
 	if err != nil {
 		return observedGeneration, false, err
@@ -2413,29 +2443,10 @@ func reconcileMetadataSnapshotHeadersComplete(ctx context.Context, db *sql.DB, r
 	needsWork := delta.changed || incomplete != 0
 	targetGeneration := observedGeneration
 	if reserveDetectedChange && needsWork {
-		var appliedGeneration int64
-		if err := tx.QueryRowContext(ctx, `SELECT applied_generation FROM metadata_cache_state
-			WHERE repository_database_id=?`, repositoryDatabaseID).Scan(&appliedGeneration); err != nil {
+		var reserved bool
+		targetGeneration, reserved, err = reserveMetadataRefreshGenerationTx(ctx, tx, db, authority, repositoryDatabaseID, observedGeneration)
+		if err != nil || !reserved {
 			return observedGeneration, false, err
-		}
-		if appliedGeneration == observedGeneration {
-			result, reserveErr := db.ExecContext(ctx, `UPDATE repositories
-				SET required_generation=required_generation+1
-				WHERE id=? AND metadata_cache_binding=? AND required_generation=?`,
-				authority.RepositoryID, authority.Binding, observedGeneration)
-			if reserveErr != nil {
-				return observedGeneration, false, reserveErr
-			}
-			reserved, reserveErr := result.RowsAffected()
-			if reserveErr != nil {
-				return observedGeneration, false, reserveErr
-			}
-			if reserved != 1 {
-				return observedGeneration, false, nil
-			}
-			targetGeneration = observedGeneration + 1
-		} else if appliedGeneration > observedGeneration {
-			return observedGeneration, false, fmt.Errorf("metadata cache generation exceeds authoritative generation")
 		}
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE metadata_cache_state SET last_reconciled=? WHERE repository_database_id=?`,
@@ -2445,11 +2456,189 @@ func reconcileMetadataSnapshotHeadersComplete(ctx context.Context, db *sql.DB, r
 	return targetGeneration, needsWork, tx.Commit()
 }
 
+// reserveMetadataRefreshGenerationTx marks the cache out of date for a change
+// a complete refresh is about to write, and returns the generation that
+// refresh then publishes. If the cache is already out of date (applied is
+// behind observedGeneration), that earlier reservation covers this change too
+// and nothing new is reserved. reserved is false when another reservation
+// moved the authoritative generation first; the refresh must then write
+// nothing more, because only the refresh for the newest reservation may
+// publish. The reservation is committed in the main database before the
+// cache transaction commits, so a cache change is never visible as current.
+func reserveMetadataRefreshGenerationTx(ctx context.Context, tx *sql.Tx, db *sql.DB, authority MetadataReadAuthority, repositoryDatabaseID, observedGeneration int64) (generation int64, reserved bool, err error) {
+	var appliedGeneration int64
+	if err := tx.QueryRowContext(ctx, `SELECT applied_generation FROM metadata_cache_state
+		WHERE repository_database_id=?`, repositoryDatabaseID).Scan(&appliedGeneration); err != nil {
+		return observedGeneration, false, err
+	}
+	if appliedGeneration > observedGeneration {
+		return observedGeneration, false, fmt.Errorf("metadata cache generation exceeds authoritative generation")
+	}
+	if appliedGeneration < observedGeneration {
+		return observedGeneration, true, nil
+	}
+	result, err := db.ExecContext(ctx, `UPDATE repositories
+		SET required_generation=required_generation+1
+		WHERE id=? AND metadata_cache_binding=? AND required_generation=?`,
+		authority.RepositoryID, authority.Binding, observedGeneration)
+	if err != nil {
+		return observedGeneration, false, &metadataMainDatabaseError{err: err}
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return observedGeneration, false, &metadataMainDatabaseError{err: err}
+	}
+	if changed != 1 {
+		return observedGeneration, false, nil
+	}
+	return observedGeneration + 1, true, nil
+}
+
+// Snapshots the engine no longer lists are removed from the cache in batches
+// before the complete header reconciliation runs, each batch in its own
+// transaction. Removing a few thousand snapshots after a large retention cut
+// can take many minutes in one transaction, and any backup cancels and rolls
+// back that whole transaction, so with frequent backups it might never finish.
+// A batch aims at about five seconds: every refresh starts at one snapshot per
+// batch, doubles while batches stay under half the target and halves when one
+// takes longer than the target. The cap keeps a single batch, and the WAL it
+// writes, bounded.
+const (
+	metadataRemovalBatchLimit  = 64
+	metadataRemovalBatchTarget = 5 * time.Second
+)
+
+// metadataRemovalBatchCommitted, when set by a test, runs after each committed
+// batch with the snapshot IDs that batch removed.
+var metadataRemovalBatchCommitted func(removed []string)
+
+// RemoveForgottenMetadataSnapshotsForRefreshContext removes, oldest first,
+// every cached snapshot that is not in snapshots, the complete and already
+// checked native listing of this refresh. It removes exactly what the header
+// reconciliation would otherwise remove in its own transaction, so that
+// transaction then only publishes headers.
+//
+// Before the first batch commits, the cache is marked out of date through the
+// same generation reservation the reconciliation uses, and the returned
+// generation is the one the refresh must publish. A partly removed cache is
+// therefore never reported as current, and reads that need a complete cache
+// wait as they do for any other refresh. If the refresh is cancelled between
+// batches, the committed batches stay (the engine has already forgotten those
+// snapshots) and the reserved generation stays dirty, so the next complete
+// refresh removes the rest and publishes the same final cache. Batches never
+// set applied_generation or last_reconciled.
+//
+// Each batch reads the authoritative generation and the cached snapshots in
+// its own transaction, because other writers can run between batches. When a
+// newer generation has been reserved meanwhile, removal stops without an
+// error; the reconciliation sees the same reservation and publishes nothing.
+func RemoveForgottenMetadataSnapshotsForRefreshContext(ctx context.Context, db *sql.DB, repositoryID string, snapshots []models.Snapshot, observedGeneration int64) (int64, error) {
+	keep := snapshotIDs(snapshots)
+	generation := observedGeneration
+	size := 1
+	for {
+		if err := ctx.Err(); err != nil {
+			return generation, err
+		}
+		started := time.Now()
+		removed, next, err := removeForgottenMetadataSnapshotBatch(ctx, db, repositoryID, keep, generation, size)
+		if err != nil || len(removed) == 0 {
+			return next, err
+		}
+		generation = next
+		size = nextMetadataRemovalBatchSize(size, time.Since(started))
+		if metadataRemovalBatchCommitted != nil {
+			metadataRemovalBatchCommitted(removed)
+		}
+	}
+}
+
+func nextMetadataRemovalBatchSize(size int, elapsed time.Duration) int {
+	switch {
+	case elapsed < metadataRemovalBatchTarget/2:
+		return min(2*size, metadataRemovalBatchLimit)
+	case elapsed > metadataRemovalBatchTarget:
+		return max(size/2, 1)
+	}
+	return size
+}
+
+// removeForgottenMetadataSnapshotBatch removes up to limit of the oldest
+// cached snapshots missing from keep in one transaction, and returns them
+// with the generation the refresh publishes. It removes nothing when there is
+// nothing left to remove or a newer generation was reserved.
+func removeForgottenMetadataSnapshotBatch(ctx context.Context, db *sql.DB, repositoryID string, keep []string, generation int64, limit int) (_ []string, _ int64, err error) {
+	handle, _, err := metadataCacheWriter(ctx, db, repositoryID)
+	if err != nil {
+		return nil, generation, err
+	}
+	defer func() { err = handle.settle(err) }()
+	tx, err := handle.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, generation, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	// Read the main database only once this transaction holds the cache
+	// writer: a writer that reserved a newer generation before adding a
+	// header has then either committed both, or not yet written the header.
+	authority, err := LoadMetadataReadAuthority(ctx, db, repositoryID)
+	if err != nil {
+		return nil, generation, err
+	}
+	if authority.Binding != handle.binding {
+		return nil, generation, ErrMetadataCacheBinding
+	}
+	if authority.RequiredGeneration != generation {
+		return nil, generation, nil
+	}
+	repositoryDatabaseID, err := metadataRepositoryDatabaseIDForAuthority(ctx, tx, authority)
+	if err != nil {
+		return nil, generation, err
+	}
+	if err := stageMetadataSnapshotIDs(ctx, tx, keep); err != nil {
+		return nil, generation, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT snapshot_id FROM metadata_cache_snapshots s WHERE repository_database_id=?
+		AND NOT EXISTS(SELECT 1 FROM replicaro_snapshot_ids keep WHERE keep.snapshot_id=s.snapshot_id)
+		ORDER BY timestamp,snapshot_id LIMIT ?`, repositoryDatabaseID, limit)
+	if err != nil {
+		return nil, generation, err
+	}
+	remove := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return nil, generation, err
+		}
+		remove = append(remove, id)
+	}
+	if err := closeRows(rows); err != nil {
+		return nil, generation, err
+	}
+	if len(remove) == 0 {
+		return nil, generation, nil
+	}
+	next, reserved, err := reserveMetadataRefreshGenerationTx(ctx, tx, db, authority, repositoryDatabaseID, generation)
+	if err != nil || !reserved {
+		return nil, generation, err
+	}
+	// The detach stages its own IDs in replicaro_snapshot_ids, replacing the
+	// keep list; nothing below reads keep from that table again.
+	if err := detachMetadataSnapshotsTx(ctx, tx, repositoryID, remove); err != nil {
+		return nil, next, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, next, err
+	}
+	return remove, next, nil
+}
+
 func CompleteMetadataRefresh(db *sql.DB, repositoryID string, observedGeneration int64) (bool, error) {
 	return CompleteMetadataRefreshContext(context.Background(), db, repositoryID, observedGeneration)
 }
 
-func CompleteMetadataRefreshContext(ctx context.Context, db *sql.DB, repositoryID string, observedGeneration int64) (bool, error) {
+func CompleteMetadataRefreshContext(ctx context.Context, db *sql.DB, repositoryID string, observedGeneration int64) (_ bool, err error) {
 	// The one main read happens immediately before final cache publication. Main
 	// first can transiently report incomplete after a cache failure, but it cannot
 	// report a stale cache complete. A later main reservation is observed by the
@@ -2459,6 +2648,7 @@ func CompleteMetadataRefreshContext(ctx context.Context, db *sql.DB, repositoryI
 	if err != nil {
 		return false, err
 	}
+	defer func() { err = handle.settle(err) }()
 	if authority.RequiredGeneration != observedGeneration {
 		return false, nil
 	}
@@ -2510,11 +2700,12 @@ func CompleteMetadataRefreshContext(ctx context.Context, db *sql.DB, repositoryI
 	return true, tx.Commit()
 }
 
-func MarkMetadataReconciled(db *sql.DB, repositoryID string, at time.Time) error {
+func MarkMetadataReconciled(db *sql.DB, repositoryID string, at time.Time) (err error) {
 	handle, _, err := metadataCacheWriter(context.Background(), db, repositoryID)
 	if err != nil {
 		return err
 	}
+	defer func() { err = handle.settle(err) }()
 	_, err = handle.writer.Exec(`INSERT INTO metadata_cache_state(repository_database_id,last_reconciled,applied_generation)
 		SELECT database_id,?,0 FROM repositories WHERE id=?
 		ON CONFLICT(repository_database_id) DO UPDATE SET last_reconciled=excluded.last_reconciled`, at.UTC().Format(time.RFC3339), repositoryID)

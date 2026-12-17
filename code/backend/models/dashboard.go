@@ -15,6 +15,11 @@ type DashboardStats struct {
 // the vault's name.
 const DashboardIssueKopiaPolicyStuck = "kopia_policy_stuck"
 
+// DashboardIssueMetadataCacheUnusable is the kind of the issue a vault gets
+// while its File History cache is damaged, from a newer Replicaro, bound to an
+// earlier connection, or failing its upgrade; its title is the vault's name.
+const DashboardIssueMetadataCacheUnusable = "metadata_cache_unusable"
+
 type DashboardIssue struct {
 	ID              string `json:"id"`
 	Timestamp       string `json:"timestamp"`

@@ -129,6 +129,7 @@ func portableDefinitionFromModel(job models.BackupJob) portableJobDefinition {
 			SkipNoBackupFolders:     job.SkipNoBackupFolders,
 			SkipCacheDirFolders:     job.SkipCacheDirFolders,
 			SkipMarkerFileName:      job.SkipMarkerFileName,
+			SkipCloudOnlyFiles:      job.SkipCloudOnlyFiles,
 			BeforeScriptPath:        job.BeforeScriptPath,
 			BeforeScriptMustSucceed: job.BeforeScriptMustSucceed,
 			AfterScriptPath:         job.AfterScriptPath,
@@ -304,7 +305,7 @@ func insertDormantRecoveryJobs(tx *sql.Tx, repositoryID string, definitions []Do
 		var activeJSON, portableJSON, alias string
 		var name, source, sourceKind, sourceStorageVersion, sourceStorageKey, sourceStorageJSON, sourceBindingState string
 		var schedule, excludes, tag, beforeScriptPath, afterScriptPath string
-		var skipNoBackup, skipCacheDir bool
+		var skipNoBackup, skipCacheDir, skipCloudOnly bool
 		var skipMarkerName string
 		var beforeScriptMustSucceed, afterScriptMustSucceed bool
 		var retention, enabled int
@@ -312,13 +313,13 @@ func insertDormantRecoveryJobs(tx *sql.Tx, repositoryID string, definitions []Do
 		err = tx.QueryRow(`SELECT name,source,source_storage_version,source_storage_key,
 			source_storage_json,source_binding_state,schedule,retention,retention_hourly,retention_daily,
 			retention_weekly,retention_monthly,retention_yearly,excludes,
-			skip_nobackup_folders,skip_cachedir_folders,skip_marker_file_name,tag,
+			skip_nobackup_folders,skip_cachedir_folders,skip_marker_file_name,skip_cloud_only_files,tag,
 			before_script_path,before_script_must_succeed,after_script_path,after_script_must_succeed,
 			engine_settings,
 			portable_target_ids,enabled,resolved_source_path,source_kind FROM backup_jobs WHERE id=?`, definition.JobID).Scan(
 			&name, &source, &sourceStorageVersion, &sourceStorageKey, &sourceStorageJSON, &sourceBindingState,
 			&schedule, &retention, &retentionHourly, &retentionDaily, &retentionWeekly,
-			&retentionMonthly, &retentionYearly, &excludes, &skipNoBackup, &skipCacheDir, &skipMarkerName,
+			&retentionMonthly, &retentionYearly, &excludes, &skipNoBackup, &skipCacheDir, &skipMarkerName, &skipCloudOnly,
 			&tag, &beforeScriptPath, &beforeScriptMustSucceed,
 			&afterScriptPath, &afterScriptMustSucceed, &activeJSON, &portableJSON, &enabled, &alias, &sourceKind)
 		if err != nil && err != sql.ErrNoRows {
@@ -338,7 +339,8 @@ func insertDormantRecoveryJobs(tx *sql.Tx, repositoryID string, definitions []Do
 					RetentionMonthly: nullableRetentionValue(retentionMonthly), RetentionYearly: nullableRetentionValue(retentionYearly),
 					Exclusions: excludes, Tag: tag,
 					SkipNoBackupFolders: skipNoBackup, SkipCacheDirFolders: skipCacheDir, SkipMarkerFileName: skipMarkerName,
-					BeforeScriptPath: beforeScriptPath, BeforeScriptMustSucceed: beforeScriptMustSucceed,
+					SkipCloudOnlyFiles: skipCloudOnly,
+					BeforeScriptPath:   beforeScriptPath, BeforeScriptMustSucceed: beforeScriptMustSucceed,
 					AfterScriptPath: afterScriptPath, AfterScriptMustSucceed: afterScriptMustSucceed,
 					EngineSettings: settings, Enabled: enabled != 0, TargetVaultUUIDs: targets,
 				},
@@ -530,8 +532,8 @@ func PrepareDormantRecoveryJob(db *sql.DB, repositoryID, jobID string) (models.B
 		RetentionMonthly: saved.RetentionMonthly, RetentionYearly: saved.RetentionYearly,
 		Excludes: saved.Exclusions, Tag: saved.Tag, Enabled: false,
 		SkipNoBackupFolders: saved.SkipNoBackupFolders, SkipCacheDirFolders: saved.SkipCacheDirFolders,
-		SkipMarkerFileName: saved.SkipMarkerFileName,
-		BeforeScriptPath:   saved.BeforeScriptPath, BeforeScriptMustSucceed: saved.BeforeScriptMustSucceed,
+		SkipMarkerFileName: saved.SkipMarkerFileName, SkipCloudOnlyFiles: saved.SkipCloudOnlyFiles,
+		BeforeScriptPath: saved.BeforeScriptPath, BeforeScriptMustSucceed: saved.BeforeScriptMustSucceed,
 		AfterScriptPath: saved.AfterScriptPath, AfterScriptMustSucceed: saved.AfterScriptMustSucceed,
 		SourceStorageVersion: saved.SourceStorageVersion, SourceStorageKey: saved.SourceStorageKey,
 		SourceStorageDescriptorJSON: saved.SourceStorageJSON, SourceBindingState: saved.SourceBindingState,

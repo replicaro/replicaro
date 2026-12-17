@@ -27,9 +27,16 @@ type BackupJob struct {
 	// marker_files.go). These are the user's own choices; the CACHEDIR.TAG
 	// one is also forced on while the job has a Kopia vault, without
 	// rewriting this saved value (see SkipsCacheDirFolders).
-	SkipNoBackupFolders     bool           `json:"skipNoBackupFolders"`
-	SkipCacheDirFolders     bool           `json:"skipCacheDirFolders"`
-	SkipMarkerFileName      string         `json:"skipMarkerFileName"`
+	SkipNoBackupFolders bool   `json:"skipNoBackupFolders"`
+	SkipCacheDirFolders bool   `json:"skipCacheDirFolders"`
+	SkipMarkerFileName  string `json:"skipMarkerFileName"`
+	// The user's "skip cloud-only or on-demand files" choice. It reaches only
+	// Restic, and only on Windows and macOS (see resticCloudOnlyArgs in the
+	// engines package); on other systems and for Kopia vaults the saved value
+	// has no effect and is kept as it is, because the same job can be
+	// recovered on a computer where it works. omitempty leaves jobs without
+	// the choice exactly as they were in the API.
+	SkipCloudOnlyFiles      bool           `json:"skipCloudOnlyFiles,omitempty"`
 	Tag                     string         `json:"tag"`
 	BeforeScriptPath        string         `json:"beforeScriptPath"`
 	BeforeScriptMustSucceed bool           `json:"beforeScriptMustSucceed"`

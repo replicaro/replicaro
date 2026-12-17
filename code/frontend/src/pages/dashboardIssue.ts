@@ -82,6 +82,13 @@ export function dashboardIssueEvent(entry: DashboardIssue): TimelineEvent {
 			isNew: entry.isNew,
 		};
 	}
+	if (entry.kind === "metadata_cache_unusable") {
+		return {
+			id: entry.id, timestamp: entry.timestamp, kind: "log", tone: "warn", tag: logTagLabel("warning"),
+			title: t("ui.overview.metadataCacheUnusable", { vault: entry.title }), outputAvailable: false, issue: true,
+			isNew: entry.isNew,
+		};
+	}
 	const level = entry.level ?? "WARN";
 	return {
 		id: entry.id, timestamp: entry.timestamp, kind: "log", tone: (entry.severity ?? (level === "ERROR" ? "error" : "warning")) === "error" ? "danger" : "warn",

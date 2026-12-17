@@ -306,14 +306,34 @@ func writeJSONStatus(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+// writeError answers a failed request with the error's text. A row that isn't
+// there any more is the exception: the database only says "sql: no rows in
+// result set", which means nothing to the person reading it. Such a row was
+// almost always removed in another window or by another request, so every page
+// gets the same sentence, and a code from which it shows its translated text.
+// A handler that knows what is missing passes its own error instead.
 func writeError(w http.ResponseWriter, status int, err error) {
 	var expected *requestDecodeError
 	markSupportResponseError(w, err, errors.As(err, &expected))
+	if errors.Is(err, sql.ErrNoRows) {
+		writeCodedError(w, status, "item_not_found", "This item no longer exists.")
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]string{
 		"error": errorToastMessage(err),
 	})
+}
+
+// lookupFailureStatus is the answer to a lookup by ID that failed: 404 only when
+// the row isn't there. A database that can't be read says nothing about the
+// row, and a page that is told 404 drops the item it was following.
+func lookupFailureStatus(err error) int {
+	if errors.Is(err, sql.ErrNoRows) {
+		return http.StatusNotFound
+	}
+	return http.StatusInternalServerError
 }
 
 func writeCodedError(w http.ResponseWriter, status int, code, message string) {
@@ -338,10 +358,29 @@ func writeRetiredBackupOptionError(w http.ResponseWriter, err error) {
 	})
 }
 
+// writeLinkedSource answers a job save or enable refused because the source
+// folder is itself a link the job's engines can't back up (err is what
+// storageavailability.RefuseLinkedSource returned). "error" keeps the English
+// text for API clients and the code lets the page show its translated text.
+func writeLinkedSource(w http.ResponseWriter, err error) {
+	code := "restic_linked_source"
+	if errors.Is(err, storageavailability.ErrJunctionSource) {
+		code = "junction_source"
+	}
+	markSupportResponseError(w, err, true)
+	writeCodedError(w, http.StatusConflict, code, err.Error())
+}
+
+func jobHasResticVault(job models.BackupJob) bool {
+	return slices.ContainsFunc(job.Targets, func(target models.BackupJobTarget) bool {
+		return target.Engine == engines.ResticID
+	})
+}
+
 // writeFileSourceOptionsUnavailable answers a single-file job saved with
-// exclusion or skip-folder options. It is a 400 like any other refused input;
-// "error" keeps the English text for API clients and the code lets the page
-// show its own translated text.
+// exclusion, skip-folder or cloud-only options. It is a 400 like any other
+// refused input; "error" keeps the English text for API clients and the code
+// lets the page show its own translated text.
 func writeFileSourceOptionsUnavailable(w http.ResponseWriter) {
 	markSupportResponseError(w, database.ErrFileSourceExclusions, true)
 	writeCodedError(w, http.StatusBadRequest, "file_source_options_unavailable", database.ErrFileSourceExclusions.Error())
@@ -556,6 +595,7 @@ func handlerForExecutionInstanceWithReader(
 	registerAppUpdateHandlers(mux, updater, readDB)
 	registerRcloneAuthHandlers(mux, db, rcloneAuth)
 	registerDownloadHandlers(mux, db, runtimeManager)
+	registerSnapshotCompareHandler(mux, db, runtimeManager)
 	// New vault creation has no preview reservation. The single intent begins
 	// only when the create request reaches its non-atomic native boundary.
 	handle(mux, "/api/vaults/connect/preview", handleExistingVaultPreview(db, rcloneAuth))
@@ -751,7 +791,7 @@ func handlerForExecutionInstanceWithReader(
 		}
 		operation, err := database.GetOperation(readDB, operationID)
 		if err != nil {
-			writeError(w, http.StatusNotFound, err)
+			writeError(w, lookupFailureStatus(err), err)
 			return
 		}
 		live := runtimeManager.Snapshot(operationID)
@@ -867,7 +907,7 @@ func handlerForExecutionInstanceWithReader(
 		}
 		operation, err := database.GetOperation(db, request.OperationID)
 		if err != nil {
-			writeError(w, http.StatusNotFound, err)
+			writeError(w, lookupFailureStatus(err), err)
 			return
 		}
 		if operation.Status != "queued" && operation.Status != "running" {
@@ -1159,7 +1199,7 @@ func handlerForExecutionInstanceWithReader(
 				return
 			}
 			if err := database.DiscardDormantRecoveryJob(db, repositoryID, jobID); err != nil {
-				writeError(w, http.StatusNotFound, err)
+				writeError(w, lookupFailureStatus(err), err)
 				return
 			}
 			profilesync.Wake(db)
@@ -1171,7 +1211,7 @@ func handlerForExecutionInstanceWithReader(
 		if r.URL.Query().Get("reconnect") == "true" {
 			repoModel, err := database.GetRepository(readDB, r.URL.Query().Get("id"))
 			if err != nil {
-				writeError(w, http.StatusNotFound, err)
+				writeError(w, lookupFailureStatus(err), err)
 				return
 			}
 			w.Header().Set("Cache-Control", "no-store")
@@ -1199,7 +1239,7 @@ func handlerForExecutionInstanceWithReader(
 		repoModel, err := repoFromRequest(readDB, r)
 
 		if err != nil {
-			writeError(w, http.StatusNotFound, err)
+			writeError(w, lookupFailureStatus(err), err)
 			return
 		}
 
@@ -1307,7 +1347,7 @@ func handlerForExecutionInstanceWithReader(
 		}
 		repo, err := database.GetRepository(db, req.RepositoryID)
 		if err != nil {
-			writeError(w, http.StatusNotFound, err)
+			writeError(w, lookupFailureStatus(err), err)
 			return
 		}
 		writeAdmissionError := func(err error) {
@@ -1315,7 +1355,7 @@ func handlerForExecutionInstanceWithReader(
 				errors.Is(err, database.ErrVaultPasswordChangeRecoveryRequired) {
 				writeError(w, http.StatusConflict, err)
 			} else {
-				writeError(w, http.StatusNotFound, err)
+				writeError(w, lookupFailureStatus(err), err)
 			}
 		}
 		if err := database.ValidateRepositoryMutationAdmission(db, repo.ID); err != nil {
@@ -1375,7 +1415,7 @@ func handlerForExecutionInstanceWithReader(
 		}
 		current, err := database.GetRepository(db, repo.ID)
 		if err != nil {
-			writeError(w, http.StatusNotFound, err)
+			writeError(w, lookupFailureStatus(err), err)
 			return
 		}
 		if current.Engine != repo.Engine || current.Connector != repo.Connector {
@@ -1492,7 +1532,7 @@ func handlerForExecutionInstanceWithReader(
 
 		repoModel, err := repoFromRequest(db, r)
 		if err != nil {
-			writeError(w, http.StatusNotFound, err)
+			writeError(w, lookupFailureStatus(err), err)
 			return
 		}
 		startManualRepositoryTask(db, runtimeManager, w, repoModel, "check")
@@ -1501,7 +1541,7 @@ func handlerForExecutionInstanceWithReader(
 	handle(mux, "/api/repository/maintenance", func(w http.ResponseWriter, r *http.Request) {
 		repoModel, err := repoFromRequest(db, r)
 		if err != nil {
-			writeError(w, http.StatusNotFound, err)
+			writeError(w, lookupFailureStatus(err), err)
 			return
 		}
 		startManualRepositoryTask(db, runtimeManager, w, repoModel, "maintenance")
@@ -1518,7 +1558,7 @@ func handlerForExecutionInstanceWithReader(
 		}
 		repoModel, err := repoFromRequest(readDB, r)
 		if err != nil {
-			writeError(w, http.StatusNotFound, err)
+			writeError(w, lookupFailureStatus(err), err)
 			return
 		}
 		status, err := readVaultSizeStatus(db, readDB, repoModel.ID)
@@ -1536,7 +1576,7 @@ func handlerForExecutionInstanceWithReader(
 		}
 		repoModel, err := repoFromRequest(db, r)
 		if err != nil {
-			writeError(w, http.StatusNotFound, err)
+			writeError(w, lookupFailureStatus(err), err)
 			return
 		}
 		force := r.URL.Query().Get("force") == "true"
@@ -1553,12 +1593,15 @@ func handlerForExecutionInstanceWithReader(
 		repoModel, err := repoFromRequest(readDB, r)
 
 		if err != nil {
-			writeError(w, http.StatusNotFound, err)
+			writeError(w, lookupFailureStatus(err), err)
 			return
 		}
 		authority, err := database.LoadMetadataReadAuthority(r.Context(), readDB, repoModel.ID)
 		if err != nil {
-			writeError(w, http.StatusNotFound, err)
+			writeError(w, lookupFailureStatus(err), err)
+			return
+		}
+		if refuseNotedMetadataCacheDamage(w, db, readDB, repoModel.ID) {
 			return
 		}
 		listVisibleCached := func() ([]models.Snapshot, error) {
@@ -1572,7 +1615,7 @@ func handlerForExecutionInstanceWithReader(
 			}
 			visible := make([]models.Snapshot, 0, len(snapshots))
 			for _, snapshot := range snapshots {
-				snapshot = models.PresentSnapshot(snapshot, repoModel.ProfileUUID, knownJobs)
+				snapshot = models.PresentSnapshot(snapshot, repoModel, knownJobs)
 				if snapshot.Presentation != models.SnapshotPresentationHidden {
 					visible = append(visible, snapshot)
 				}
@@ -1597,16 +1640,25 @@ func handlerForExecutionInstanceWithReader(
 				// (an untagged Restic snapshot is indexed beneath "/"); when
 				// the field is absent, the picker uses the roots instead.
 				NativeSourcePaths []string `json:"nativeSourcePaths,omitempty"`
+				// CompareGroup is equal for backups that can be compared with
+				// each other (snapshotCompareGroup), and left out for a backup
+				// that can't be compared. The page only tests it for equality.
+				CompareGroup string `json:"compareGroup,omitempty"`
 			}
 			var fileRoots map[string]map[string]models.SnapshotSourceRoot
 			if len(snapshots) != 0 {
 				// Browse of a file root is refused on its own request too, so a
 				// lookup that fails only costs the hint; the list still answers.
-				fileRoots, _ = database.MetadataSnapshotFileRootsForAuthority(r.Context(), readDB, authority, nil)
+				// Damage found here is logged, as later requests are refused
+				// because of it.
+				var rootsErr error
+				fileRoots, rootsErr = database.MetadataSnapshotFileRootsForAuthority(r.Context(), readDB, authority, nil)
+				logMetadataCacheProblem(db, readDB, repoModel.ID, rootsErr)
 			}
 			response := make([]responseSnapshot, 0, len(snapshots))
 			for _, snapshot := range snapshots {
-				item := responseSnapshot{Snapshot: snapshot, MachineLabel: snapshot.PresentationMachineLabel, NativeSourcePaths: snapshot.NativeSourcePaths}
+				item := responseSnapshot{Snapshot: snapshot, MachineLabel: snapshot.PresentationMachineLabel, NativeSourcePaths: snapshot.NativeSourcePaths,
+					CompareGroup: snapshotCompareGroup(snapshot)}
 				for _, root := range snapshot.SourceRoots {
 					identity := models.WithSnapshotNativeRootIdentity(root).Identity
 					if _, file := fileRoots[snapshot.ID][identity]; file {
@@ -1624,6 +1676,9 @@ func handlerForExecutionInstanceWithReader(
 				if errors.Is(listErr, database.ErrMetadataIndexingUnavailable) {
 					// Restore polls headers while observing the separate busy status.
 					writeVisible(nil)
+					return
+				}
+				if writeMetadataCacheProblem(w, db, readDB, repoModel.ID, listErr) {
 					return
 				}
 				writeError(w, http.StatusInternalServerError, listErr)
@@ -1645,6 +1700,9 @@ func handlerForExecutionInstanceWithReader(
 				writeVisible(nil)
 				return
 			}
+			if writeMetadataCacheProblem(w, db, readDB, repoModel.ID, err) {
+				return
+			}
 			writeError(w, http.StatusInternalServerError, err)
 			return
 		}
@@ -1656,7 +1714,7 @@ func handlerForExecutionInstanceWithReader(
 		repoModel, err := repoFromRequest(readDB, r)
 
 		if err != nil {
-			writeError(w, http.StatusNotFound, err)
+			writeError(w, lookupFailureStatus(err), err)
 			return
 		}
 		snapshotID := r.URL.Query().Get("snapshotId")
@@ -1677,6 +1735,9 @@ func handlerForExecutionInstanceWithReader(
 			writeError(w, http.StatusInternalServerError, jobsErr)
 			return
 		}
+		if refuseNotedMetadataCacheDamage(w, db, readDB, repoModel.ID) {
+			return
+		}
 		// Large folders are paged the way File History pages: up to
 		// metadataPageSize entries per response, with offset, nextOffset and
 		// hasMore. A request without offset gets the first page. No revision is
@@ -1691,7 +1752,7 @@ func handlerForExecutionInstanceWithReader(
 		_, entries, ready, cacheErr := database.ReadyMetadataSnapshotRootEntriesPageForAuthority(
 			r.Context(), readDB, authority, snapshotID, browsePath, metadataPageSize+1, offset,
 			func(cachedSnapshot models.Snapshot) (string, bool) {
-				cachedSnapshot = models.PresentSnapshot(cachedSnapshot, repoModel.ProfileUUID, knownJobs)
+				cachedSnapshot = models.PresentSnapshot(cachedSnapshot, repoModel, knownJobs)
 				if cachedSnapshot.Presentation == models.SnapshotPresentationHidden {
 					hidden = true
 					return "", false
@@ -1706,6 +1767,9 @@ func handlerForExecutionInstanceWithReader(
 		if cacheErr != nil {
 			if errors.Is(cacheErr, database.ErrMetadataIndexingUnavailable) {
 				writeCodedError(w, http.StatusConflict, "metadata_not_ready", "backup data is still being prepared")
+				return
+			}
+			if writeMetadataCacheProblem(w, db, readDB, repoModel.ID, cacheErr) {
 				return
 			}
 			writeError(w, http.StatusInternalServerError, cacheErr)
@@ -1794,6 +1858,10 @@ func handlerForExecutionInstanceWithReader(
 		prepareMetadata(db, readDB, w, r)
 	})
 
+	handle(mux, "/api/metadata/cache/reset", func(w http.ResponseWriter, r *http.Request) {
+		resetMetadataCache(db, runtimeManager, w, r)
+	})
+
 	handle(mux, "/api/snapshot", func(w http.ResponseWriter, r *http.Request) {
 
 		if r.Method != http.MethodDelete {
@@ -1802,7 +1870,7 @@ func handlerForExecutionInstanceWithReader(
 		}
 		repoModel, err := repoFromRequest(db, r)
 		if err != nil {
-			writeError(w, http.StatusNotFound, err)
+			writeError(w, lookupFailureStatus(err), err)
 			return
 		}
 		snapshotID := r.URL.Query().Get("snapshotId")
@@ -1839,7 +1907,7 @@ func handlerForExecutionInstanceWithReader(
 		repoModel, err := repositoryByID(db, req.RepositoryID)
 
 		if err != nil {
-			writeError(w, http.StatusNotFound, err)
+			writeError(w, lookupFailureStatus(err), err)
 			return
 		}
 		if req.Content != nil && (req.Content.Kind != "snapshot" ||
@@ -1867,11 +1935,6 @@ func handlerForExecutionInstanceWithReader(
 		}
 		if err := engines.ValidateRestoreRequest(descriptor, restoreOptions); err != nil {
 			writeRestoreRequestRefusal(w, err)
-			return
-		}
-		if descriptor.ID == engines.KopiaID && req.Path != "" && !req.OriginalLocation &&
-			refuseKopiaFileIntoMissingDestination(w, r, db, repoModel.ID, req.TargetPath,
-				[]RestoreSelectionItem{{SnapshotID: req.SnapshotID, Path: req.Path, NativeRootID: req.NativeRootID}}) {
 			return
 		}
 		if refuseWhilePasswordChangeUnfinished(w, db, repoModel.ID) {
@@ -1911,7 +1974,7 @@ func handlerForExecutionInstanceWithReader(
 		repoModel, err := repositoryByID(db, req.RepositoryID)
 
 		if err != nil {
-			writeError(w, http.StatusNotFound, err)
+			writeError(w, lookupFailureStatus(err), err)
 			return
 		}
 		started := time.Now()
@@ -2136,6 +2199,9 @@ func handlerForExecutionInstanceWithReader(
 				}
 			}
 			represented := map[string]bool{}
+			// Set when this request gives the job a vault it doesn't have yet: any
+			// vault of a new job, and a newly added one on an edit.
+			addsVault, addsResticVault := false, false
 			for _, repositoryID := range req.RepositoryIDs {
 				repository, repositoryErr := database.GetRepository(db, strings.TrimSpace(repositoryID))
 				if repositoryErr != nil {
@@ -2143,6 +2209,12 @@ func handlerForExecutionInstanceWithReader(
 					return
 				}
 				represented[repository.Engine] = true
+				if !slices.ContainsFunc(stored.Targets, func(target models.BackupJobTarget) bool {
+					return target.RepositoryID == repository.ID
+				}) {
+					addsVault = true
+					addsResticVault = addsResticVault || repository.Engine == engines.ResticID
+				}
 			}
 			// Only saving a job refuses retired Advanced options. A job that
 			// still carries one keeps running, loading and publishing
@@ -2205,6 +2277,7 @@ func handlerForExecutionInstanceWithReader(
 				SkipNoBackupFolders:     req.SkipNoBackupFolders,
 				SkipCacheDirFolders:     req.SkipCacheDirFolders,
 				SkipMarkerFileName:      req.SkipMarkerFileName,
+				SkipCloudOnlyFiles:      req.SkipCloudOnlyFiles,
 				Tag:                     req.Tag,
 				BeforeScriptPath:        req.BeforeScriptPath,
 				BeforeScriptMustSucceed: req.BeforeScriptMustSucceed,
@@ -2227,6 +2300,25 @@ func handlerForExecutionInstanceWithReader(
 				}
 				writeError(w, http.StatusConflict, validationErr)
 				return
+			}
+			if addsVault {
+				// An edit that adds no vault isn't checked, so a job that already has
+				// a linked source can still be renamed or rescheduled; the targets
+				// that can't back it up fail when it runs. A Kopia vault added to a
+				// job that reads a symbolic link is fine even if the job also has a
+				// Restic one. An existing job is checked where its backups read
+				// (stored has its alias), but with the source of this request: an
+				// imported job that isn't bound yet can get a different one in this
+				// very edit.
+				location := job
+				if r.Method == http.MethodPut {
+					location = stored
+					location.Source = job.Source
+				}
+				if err := storageavailability.RefuseLinkedSource(r.Context(), location, addsResticVault); err != nil {
+					writeLinkedSource(w, err)
+					return
+				}
 			}
 			for _, repositoryID := range req.RepositoryIDs {
 				job.Targets = append(job.Targets, models.BackupJobTarget{RepositoryID: strings.TrimSpace(repositoryID)})
@@ -2256,7 +2348,7 @@ func handlerForExecutionInstanceWithReader(
 					}
 					if errors.Is(err, database.ErrFileSourceExclusions) {
 						// The user's input, not a server fault: a file job can't
-						// keep exclusions or marker-file options.
+						// keep exclusions, marker-file or cloud-only options.
 						writeFileSourceOptionsUnavailable(w)
 						return
 					}
@@ -2492,7 +2584,7 @@ func handlerForExecutionInstanceWithReader(
 		job, err := database.GetJob(db, jobID)
 
 		if err != nil {
-			writeError(w, http.StatusNotFound, err)
+			writeError(w, lookupFailureStatus(err), err)
 			return
 		}
 		if *req.Enabled && !job.Enabled {
@@ -2512,6 +2604,16 @@ func handlerForExecutionInstanceWithReader(
 				return
 			}
 			sourceBinding = &bound
+		}
+		if *req.Enabled && !job.Enabled {
+			// Turning the job on again would only schedule backups that the check
+			// before each run refuses. A job with both engines is refused for a
+			// symbolic link too, although Kopia could run: enabling covers the whole
+			// job, and the message says what to do.
+			if err := storageavailability.RefuseLinkedSource(r.Context(), job, jobHasResticVault(job)); err != nil {
+				writeLinkedSource(w, err)
+				return
+			}
 		}
 		changed, err := database.SetJobEnabledWithSourceBindingCommitted(db, jobID, *req.Enabled, job.Source, sourceBinding)
 		if err != nil {

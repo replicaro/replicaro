@@ -49,6 +49,13 @@
 // checked once, and if that check fails the state is set with its own source,
 // RcloneRemoteCheckSource.
 //
+// Next to the source the state keeps a reason, which only selects the text on
+// the vault card: "recovery_profile" when the conclusive error was that the
+// vault's recovery profile can't be opened, and empty otherwise. A state set
+// without a reason gets it at the next such error, without a second issue or
+// notification; the issue and the notification keep the general text. The
+// reason goes away with the state.
+//
 // How it is cleared: by the next success of the same job kind or worker that
 // set it, whichever path that success came through (a worker's success is
 // also recorded when its work is done on its behalf, for example a Kopia
@@ -205,7 +212,7 @@ func CheckRcloneRemoteAfterFailure(db *sql.DB, repositoryID, kind string) string
 	if refused.Code != engines.RcloneRemoteConfigNotRespondingCode {
 		// A config file on a share or drive that didn't answer in time may
 		// answer on the next run, so only the other findings set the state.
-		markRequired(db, repositoryID, RcloneRemoteCheckSource, true)
+		markRequired(db, repositoryID, RcloneRemoteCheckSource, nil, true)
 	}
 	return refused.Error()
 }
@@ -284,7 +291,7 @@ func RecordOperationResult(db *sql.DB, repositoryID, kind, status string, cause 
 		clearRcloneRemoteCheck(db, repositoryID)
 	case "failed", "reconnect_required":
 		if status == "reconnect_required" || Conclusive(cause) {
-			markRequired(db, repositoryID, kind, kind != "backup")
+			markRequired(db, repositoryID, kind, cause, kind != "backup")
 		}
 	}
 }
@@ -328,7 +335,7 @@ func RecordWorkerFailure(db *sql.DB, repositoryID, worker string, startedAt time
 		return
 	}
 	if Conclusive(cause) {
-		markRequired(db, repositoryID, worker, true)
+		markRequired(db, repositoryID, worker, cause, true)
 		return
 	}
 	if excludedFromClock(db, repositoryID, cause) ||
@@ -370,7 +377,7 @@ func RecordWorkerFailure(db *sql.DB, repositoryID, worker string, startedAt time
 		}
 		return
 	}
-	markRequired(db, repositoryID, worker, true)
+	markRequired(db, repositoryID, worker, nil, true)
 }
 
 // kopiaPolicyStorageFull reports whether a failed Kopia policy update ran out
@@ -427,9 +434,14 @@ func resetClock(db *sql.DB, repositoryID, worker string) {
 // markRequired sets the state and, only when this call set it, writes the
 // dashboard issue and (unless notify is false) sends the notification. The
 // set is one conditional upsert, so two callers racing to set it send one
-// message between them.
-func markRequired(db *sql.DB, repositoryID, source string, notify bool) {
-	changed, err := database.MarkVaultReconnectRequired(db, repositoryID, source, now())
+// message between them. cause is the conclusive error, or nil when the state
+// is set for another reason; it only decides the saved reason.
+func markRequired(db *sql.DB, repositoryID, source string, cause error, notify bool) {
+	reason := ""
+	if errors.Is(cause, vaultprofile.ErrRecoveryProfileUnreadable) {
+		reason = database.ReconnectReasonRecoveryProfile
+	}
+	changed, err := database.MarkVaultReconnectRequired(db, repositoryID, source, reason, now())
 	if err != nil {
 		// For example the vault was removed meanwhile (foreign key). Nothing to
 		// tell the user about then.

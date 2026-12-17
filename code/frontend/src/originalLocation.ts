@@ -11,11 +11,17 @@ import type { Snapshot } from "./types";
 // backup belongs to a job on this computer, jobSource is the job's current
 // source (see jobCurrentSource) and replaces the recorded root, so a job moved
 // with "Update job source" opens where its files are now. A file opens the
-// folder that holds it; a folder opens itself.
+// folder that holds it. A folder opens itself, because a restored folder's
+// contents go straight into the destination (see inOwnSubfolder for the
+// exception).
 export interface OriginalItem {
 	root: string;
 	path: string;
 	isFile: boolean;
+	// Set when a folder is restored into a subfolder of its own name, as
+	// several selected items in one destination are. The folder that held it
+	// then puts it back; opening the folder itself would nest it inside itself.
+	inOwnSubfolder?: boolean;
 	jobSource?: string;
 	// The backup's own source paths. Only needed for a root of "/", where an
 	// untagged Restic snapshot keeps its archive tree (C/Users/... for a
@@ -107,7 +113,7 @@ export function originalLocation(item: OriginalItem): string {
 		: item.root === "/" && item.nativeSourcePaths?.length
 			? archiveItemPath(item.path, item.nativeSourcePaths)
 			: joinPath(item.root, item.path);
-	return item.isFile ? parentFolder(itemPath) : itemPath;
+	return item.isFile || item.inOwnSubfolder ? parentFolder(itemPath) : itemPath;
 }
 
 // Chinese list patterns for Cantonese, which uses the same separators.

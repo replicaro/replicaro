@@ -289,6 +289,10 @@ type Repository struct {
 	// package vaultreconnect). It drives the vault card's Reconnect button and
 	// message, so it survives a reload and shows in every browser.
 	ReconnectRequired bool `json:"reconnectRequired"`
+	// ReconnectReason is "recovery_profile" when the state was saved because the
+	// vault's recovery profile can't be opened, and empty otherwise. It only
+	// selects the text on the vault card.
+	ReconnectReason string `json:"reconnectReason,omitempty"`
 	// RcloneRemote is set only for an Any Rclone Remote vault.
 	RcloneRemote *RcloneRemoteSettings `json:"rcloneRemote,omitempty"`
 

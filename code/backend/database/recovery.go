@@ -154,7 +154,7 @@ func StageRecoveredLocalJobAdmissions(
 		}
 		var name, source, sourceKind, sourceStorageVersion, sourceStorageKey, sourceStorageJSON, sourceBindingState string
 		var schedule, excludes, tag, settingsJSON, portableJSON, nextRun string
-		var skipNoBackup, skipCacheDir bool
+		var skipNoBackup, skipCacheDir, skipCloudOnly bool
 		var skipMarkerName string
 		var beforeScriptPath, afterScriptPath string
 		var beforeScriptMustSucceed, afterScriptMustSucceed bool
@@ -164,13 +164,13 @@ func StageRecoveredLocalJobAdmissions(
 		if err := tx.QueryRow(`SELECT name,source,source_storage_version,source_storage_key,
 				source_storage_json,source_binding_state,schedule,retention,retention_hourly,retention_daily,
 				retention_weekly,retention_monthly,retention_yearly,excludes,
-				skip_nobackup_folders,skip_cachedir_folders,skip_marker_file_name,tag,
+				skip_nobackup_folders,skip_cachedir_folders,skip_marker_file_name,skip_cloud_only_files,tag,
 				before_script_path,before_script_must_succeed,after_script_path,after_script_must_succeed,
 				engine_settings,portable_target_ids,enabled,COALESCE(next_run,''),source_kind
 				FROM backup_jobs WHERE id=?`, reviewed.ID).Scan(
 			&name, &source, &sourceStorageVersion, &sourceStorageKey, &sourceStorageJSON,
 			&sourceBindingState, &schedule, &retention, &retentionHourly, &retentionDaily, &retentionWeekly,
-			&retentionMonthly, &retentionYearly, &excludes, &skipNoBackup, &skipCacheDir, &skipMarkerName,
+			&retentionMonthly, &retentionYearly, &excludes, &skipNoBackup, &skipCacheDir, &skipMarkerName, &skipCloudOnly,
 			&tag, &beforeScriptPath, &beforeScriptMustSucceed,
 			&afterScriptPath, &afterScriptMustSucceed,
 			&settingsJSON, &portableJSON, &enabled, &nextRun, &sourceKind,
@@ -212,7 +212,7 @@ func StageRecoveredLocalJobAdmissions(
 				reviewed.SourceStorageVersion, reviewed.SourceStorageKey, reviewed.SourceStorageDescriptorJSON) ||
 			!models.RetentionPolicyEqual(loadedRetention, reviewed) || excludes != reviewed.Excludes || tag != reviewed.Tag ||
 			skipNoBackup != reviewed.SkipNoBackupFolders || skipCacheDir != reviewed.SkipCacheDirFolders ||
-			skipMarkerName != reviewed.SkipMarkerFileName ||
+			skipMarkerName != reviewed.SkipMarkerFileName || skipCloudOnly != reviewed.SkipCloudOnlyFiles ||
 			beforeScriptPath != reviewed.BeforeScriptPath ||
 			beforeScriptMustSucceed != reviewed.BeforeScriptMustSucceed ||
 			afterScriptPath != reviewed.AfterScriptPath ||
@@ -333,7 +333,7 @@ func normalizeRecoveredJobTargets(queryer recoveredJobQueryer, repositoryID stri
 
 		var name, source, sourceKind, sourceStorageVersion, sourceStorageKey, sourceStorageJSON, sourceBindingState string
 		var schedule, excludes, tag, existingSettings, existingTargets string
-		var skipNoBackup, skipCacheDir bool
+		var skipNoBackup, skipCacheDir, skipCloudOnly bool
 		var skipMarkerName string
 		var beforeScriptPath, afterScriptPath string
 		var beforeScriptMustSucceed, afterScriptMustSucceed bool
@@ -342,12 +342,12 @@ func normalizeRecoveredJobTargets(queryer recoveredJobQueryer, repositoryID stri
 		err := queryer.QueryRow(`SELECT name, source, source_storage_version, source_storage_key,
 			source_storage_json, source_binding_state, schedule, retention, retention_hourly, retention_daily,
 			retention_weekly, retention_monthly, retention_yearly, excludes,
-			skip_nobackup_folders, skip_cachedir_folders, skip_marker_file_name, tag,
+			skip_nobackup_folders, skip_cachedir_folders, skip_marker_file_name, skip_cloud_only_files, tag,
 			before_script_path,before_script_must_succeed,after_script_path,after_script_must_succeed,
 			engine_settings, portable_target_ids, enabled, source_kind FROM backup_jobs WHERE id = ?`, job.ID).Scan(
 			&name, &source, &sourceStorageVersion, &sourceStorageKey, &sourceStorageJSON,
 			&sourceBindingState, &schedule, &retention, &retentionHourly, &retentionDaily, &retentionWeekly,
-			&retentionMonthly, &retentionYearly, &excludes, &skipNoBackup, &skipCacheDir, &skipMarkerName,
+			&retentionMonthly, &retentionYearly, &excludes, &skipNoBackup, &skipCacheDir, &skipMarkerName, &skipCloudOnly,
 			&tag, &beforeScriptPath, &beforeScriptMustSucceed,
 			&afterScriptPath, &afterScriptMustSucceed, &existingSettings, &existingTargets, &enabled, &sourceKind)
 		if err == sql.ErrNoRows {
@@ -371,6 +371,7 @@ func normalizeRecoveredJobTargets(queryer recoveredJobQueryer, repositoryID stri
 		job.SourceBindingState = sourceBindingState
 		job.Schedule, job.Retention, job.Excludes, job.Tag = schedule, retention, excludes, tag
 		job.SkipNoBackupFolders, job.SkipCacheDirFolders, job.SkipMarkerFileName = skipNoBackup, skipCacheDir, skipMarkerName
+		job.SkipCloudOnlyFiles = skipCloudOnly
 		job.RetentionHourly, job.RetentionDaily = nullableRetentionValue(retentionHourly), nullableRetentionValue(retentionDaily)
 		job.RetentionWeekly, job.RetentionMonthly = nullableRetentionValue(retentionWeekly), nullableRetentionValue(retentionMonthly)
 		job.RetentionYearly = nullableRetentionValue(retentionYearly)
@@ -718,7 +719,7 @@ func AttachRecoveredRepository(
 		}
 		if existing != 0 {
 			var name, source, schedule, excludes, tag, encoded, existingTargets string
-			var skipNoBackup, skipCacheDir bool
+			var skipNoBackup, skipCacheDir, skipCloudOnly bool
 			var skipMarkerName string
 			var beforeScriptPath, afterScriptPath string
 			var beforeScriptMustSucceed, afterScriptMustSucceed bool
@@ -729,14 +730,14 @@ func AttachRecoveredRepository(
 			if err := tx.QueryRow(`SELECT name, source, source_storage_version, source_storage_key, source_storage_json,
 				source_binding_state, schedule, retention, retention_hourly, retention_daily, retention_weekly,
 				retention_monthly, retention_yearly, excludes,
-				skip_nobackup_folders, skip_cachedir_folders, skip_marker_file_name, tag,
+				skip_nobackup_folders, skip_cachedir_folders, skip_marker_file_name, skip_cloud_only_files, tag,
 				before_script_path,before_script_must_succeed,after_script_path,after_script_must_succeed,
 				engine_settings, portable_target_ids, enabled, source_kind
 				FROM backup_jobs WHERE id = ?`, job.ID).Scan(&name, &source,
 				&sourceStorageVersion, &sourceStorageKey, &sourceStorageJSON,
 				&sourceBindingState, &schedule, &retention,
 				&retentionHourly, &retentionDaily, &retentionWeekly, &retentionMonthly, &retentionYearly,
-				&excludes, &skipNoBackup, &skipCacheDir, &skipMarkerName,
+				&excludes, &skipNoBackup, &skipCacheDir, &skipMarkerName, &skipCloudOnly,
 				&tag, &beforeScriptPath, &beforeScriptMustSucceed,
 				&afterScriptPath, &afterScriptMustSucceed, &encoded, &existingTargets, &enabled, &sourceKind); err != nil {
 				return "", nil, err
@@ -764,7 +765,7 @@ func AttachRecoveredRepository(
 				sourceBindingState != normalizedJobSourceBindingState(job.SourceBindingState) ||
 				schedule != job.Schedule || !models.RetentionPolicyEqual(loadedRetention, job) || excludes != job.Excludes ||
 				skipNoBackup != job.SkipNoBackupFolders || skipCacheDir != job.SkipCacheDirFolders ||
-				skipMarkerName != job.SkipMarkerFileName ||
+				skipMarkerName != job.SkipMarkerFileName || skipCloudOnly != job.SkipCloudOnlyFiles ||
 				tag != job.Tag || beforeScriptPath != job.BeforeScriptPath ||
 				beforeScriptMustSucceed != job.BeforeScriptMustSucceed ||
 				afterScriptPath != job.AfterScriptPath ||
@@ -805,15 +806,15 @@ func AttachRecoveredRepository(
 				(id, name, source, source_storage_version, source_storage_key, source_storage_json,
 				 source_binding_state, schedule, enabled, next_run, last_run, retention, retention_hourly, retention_daily,
 				 retention_weekly, retention_monthly, retention_yearly, excludes,
-				 skip_nobackup_folders, skip_cachedir_folders, skip_marker_file_name, tag,
+				 skip_nobackup_folders, skip_cachedir_folders, skip_marker_file_name, skip_cloud_only_files, tag,
 				 before_script_path,before_script_must_succeed,after_script_path,after_script_must_succeed,
 				 engine_settings, portable_target_ids, source_kind)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, '', '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, '', '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				job.ID, job.Name, job.Source, job.SourceStorageVersion, job.SourceStorageKey,
 				job.SourceStorageDescriptorJSON, normalizedJobSourceBindingState(job.SourceBindingState), job.Schedule,
 				job.Retention, job.RetentionHourly,
 				job.RetentionDaily, job.RetentionWeekly, job.RetentionMonthly, job.RetentionYearly, job.Excludes,
-				job.SkipNoBackupFolders, job.SkipCacheDirFolders, job.SkipMarkerFileName,
+				job.SkipNoBackupFolders, job.SkipCacheDirFolders, job.SkipMarkerFileName, job.SkipCloudOnlyFiles,
 				job.Tag, job.BeforeScriptPath, job.BeforeScriptMustSucceed,
 				job.AfterScriptPath, job.AfterScriptMustSucceed, settings, string(portableJSON), job.SourceKind)
 			if err != nil {

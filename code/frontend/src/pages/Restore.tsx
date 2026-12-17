@@ -5,19 +5,23 @@ import { Link, useNavigate, useParams } from "react-router-dom";
 import { displayPath, resticArchiveDisplayPath, resticNativeAddress } from "../nativePathDisplay";
 import { firstStrongIsolate, ltrIsolate } from "../services/rcloneRemote";
 import { jobCurrentSource, jobSourceTooltip, managedSnapshotJob, pathWithinJob } from "../jobSourceDisplay";
-import { isWindowsPath, originalLocations, pathName, snapshotRootIsFile, snapshotSourcePaths, type OriginalItem } from "../originalLocation";
+import { isWindowsPath, originalLocation, originalLocations, pathName, snapshotRootIsFile, snapshotSourcePaths, type OriginalItem } from "../originalLocation";
 import { JobSourceLabel } from "../components/JobSourceLabel";
+import { CompareBackupsDialog } from "../components/CompareBackupsDialog";
 import { DirectoryField } from "../components/DirectoryPicker";
 import { FileDownloadButton } from "../components/FileDownloadButton";
 import { PaginationControls } from "../components/ListControls";
 import { MetadataIndexNotice } from "../components/MetadataIndexNotice";
-import { EmptyState, Icon, Loading, Modal, parseTime, Tooltip, useToast } from "../components/ui";
+import { MetadataCacheNotice } from "../components/MetadataCacheNotice";
+import { metadataCacheProblemOf, useMetadataCacheProblem } from "../components/metadataCacheProblem";
+import { EmptyState, Icon, Loading, Modal, parseTime, RestoredToLine, Tooltip, useToast } from "../components/ui";
 import {
 	APIError,
 	getActiveOperations,
 	getEngines,
 	getJobs,
 	getMetadataStatus,
+	getPlatform,
 	getRepositories,
 	deleteSnapshot,
 	listCachedSnapshots,
@@ -29,6 +33,7 @@ import {
 import { activeSnapshotDeletions, followTrackedOperation, onTrackedOperationFinished, operationFailureReason } from "../services/trackedOperations";
 import type { MetadataPreparationStatus, SnapshotFilesPage } from "../services/api";
 import { defaultConflictMode, restorableContainingFolder, RESTORE_SELECTION_NAME_INVALID, restoreCapability, restoreConflictModeLabel } from "../restoreCapabilities";
+import { restoreNames, selectedItemRestoredTo, wholeBackupRestoredTo, type RestoredTo } from "../restoreNames";
 import type { BackupJob, EngineDescriptor, Repository, Snapshot, SnapshotEntry } from "../types";
 import type { MetadataIndexState } from "../types";
 
@@ -66,6 +71,65 @@ function restoreOriginalItems(choice: RestoreChoice, job: BackupJob | undefined)
 	const sources = snapshotSourcePaths(snapshot);
 	if (job) return [{ root: sources[0] ?? "", path: "", isFile: job.sourceKind === "file" || snapshotRootIsFile(snapshot, sources[0] ?? ""), jobSource }];
 	return sources.map((source) => ({ root: source, path: "", isFile: snapshotRootIsFile(snapshot, source) }));
+}
+
+// Whether a source the backup recorded is a single file, or undefined when the
+// page can't know: it belongs to a job whose kind isn't known here, or it isn't
+// indexed yet. Once indexed, a backup that isn't managed counts as a folder
+// unless its entries say it is a file. That doesn't hold for a Restic backup
+// made outside Replicaro: it is indexed beneath "/" instead of its sources (see
+// BeginSnapshotIndex in backend/engines/restic.go), so nothing here says what a
+// source is, except that "/" itself is a folder.
+function restoredSourceIsFile(snapshot: Snapshot, source: string, job: BackupJob | undefined, indexed: boolean): boolean | undefined {
+	if (snapshotRootIsFile(snapshot, source) || job?.sourceKind === "file") return true;
+	if (snapshot.nativeRootType === "d" || (job && job.sourceKind !== "unknown")) return false;
+	if (source === "/") return false;
+	const indexedBeneathSource = (snapshot.sourceRoots ?? []).some((root) => root.path === source);
+	return snapshot.presentation !== "managed" && indexed && indexedBeneathSource ? false : undefined;
+}
+
+interface RestoreReview {
+	rows: Array<{ source: string; isDir: boolean; to: RestoredTo }>;
+	severalSources: boolean;
+	// Restic only: the folders inside this backup may not match the source it
+	// recorded, so the restored files can land elsewhere in the destination.
+	layoutMayDiffer: boolean;
+}
+
+// What the "Review restore" step shows for a choice and a destination: each
+// source with the place it ends up at (see wholeBackupRestoredTo).
+//
+// A backup made outside Replicaro with a relative path records the absolute
+// source but stores the files from the relative path on. The backend finds that
+// out with Restic when the restore runs and then keeps the stored folders, so
+// the path shown here for a whole backup can be wrong for such a backup. An item
+// chosen in Browse was listed from the stored folders, and "/" holds everything
+// in either form, so for those the path is right.
+function restoreReview(choice: RestoreChoice, job: BackupJob | undefined, engine: string, destination: string, serverOS: string, indexed: boolean): RestoreReview {
+	const { snapshot } = choice;
+	const sources = [...new Set(snapshotSourcePaths(snapshot))];
+	if (choice.path) {
+		const root = snapshot.sourceRoots?.find((item) => item.nativeRootId === choice.nativeRootId)?.path ?? snapshot.source;
+		const isDir = Boolean(choice.folder);
+		const name = choice.path.slice(choice.path.lastIndexOf("/") + 1);
+		return {
+			rows: [{
+				// The item's own original path; isFile would give the folder that held it.
+				source: displayPath(originalLocation({ root, path: choice.path, isFile: false, nativeSourcePaths: sources })),
+				isDir,
+				to: selectedItemRestoredTo(destination, restoreNames(engine, serverOS, [{ name, isDir }]).names[0], serverOS),
+			}],
+			severalSources: false,
+			layoutMayDiffer: false,
+		};
+	}
+	const recorded = sources.map((path) => ({ path, isFile: restoredSourceIsFile(snapshot, path, job, indexed) }));
+	const restoredTo = wholeBackupRestoredTo(engine, destination, recorded, serverOS);
+	return {
+		rows: recorded.map(({ path, isFile }, index) => ({ source: displayPath(path), isDir: !isFile, to: restoredTo[index] })),
+		severalSources: engine === "restic" && sources.length > 1,
+		layoutMayDiffer: engine === "restic" && snapshot.presentation !== "managed" && !(sources.length === 1 && sources[0] === "/"),
+	};
 }
 
 function readPageSize() {
@@ -121,6 +185,13 @@ function entryModified(value: string) {
 // A job name can be in any script, so it is isolated in the direction of its
 // own text; left open, a Latin name would pull the Latin time marker before it
 // ("AM") into its run on a Hebrew page.
+//
+// The review lists a backup's recorded sources itself, so its line leaves them
+// out (takenLine).
+function takenLine(snapshot: Snapshot) {
+	return t("ui.restore.snapshotTaken", { date: fullDate(snapshot.timestamp), time: snapshotTime(snapshot.timestamp), size: snapshot.size ? ltrIsolate(snapshot.size) : t("ui.restore.sizeUnknown") });
+}
+
 function snapshotMeta(snapshot: Snapshot, job?: BackupJob) {
 	const sources = job ? firstStrongIsolate(job.name) : ltrIsolate(snapshotSourceLabel(snapshot));
     return t("ui.restore.snapshotMeta", { date: fullDate(snapshot.timestamp), time: snapshotTime(snapshot.timestamp), size: snapshot.size ? ltrIsolate(snapshot.size) : t("ui.restore.sizeUnknown"), sources });
@@ -157,8 +228,38 @@ function readySnapshotSet(current: Set<string>, ids: readonly string[] | undefin
 	return new Set(next);
 }
 
+// Whether a backup can be compared: "none" without a second backup of the same
+// source, "kopiaFile" for a single-file source in a Kopia vault, which Kopia's
+// diff doesn't take.
+type CompareChoice = "ready" | "none" | "kopiaFile";
+
+// The backups that can be compared with each other, newest first, by the group
+// the backend gave them. The server checks the same group again.
+function comparableSnapshots(snapshots: Snapshot[]): Map<string, Snapshot[]> {
+	const groups = new Map<string, Snapshot[]>();
+	for (const snapshot of snapshots) {
+		if (!snapshot.compareGroup || snapshot.nativeRootType === "f") continue;
+		const group = groups.get(snapshot.compareGroup);
+		if (group) group.push(snapshot);
+		else groups.set(snapshot.compareGroup, [snapshot]);
+	}
+	for (const group of groups.values()) group.sort((left, right) => (parseTime(right.timestamp)?.getTime() ?? 0) - (parseTime(left.timestamp)?.getTime() ?? 0));
+	return groups;
+}
+
+// A path of a compared backup as the snapshot browser shows it: below the
+// source, or the original path for a backup that is browsed beneath "/". The
+// empty path is a single-file source itself.
+function comparedPathLabel(snapshot: Snapshot, path: string): string {
+	const root = snapshot.sourceRoots?.[0]?.path ?? "";
+	if (path === "") return pathName(snapshotSourcePaths(snapshot)[0] ?? root);
+	return root === "/" ? resticArchiveDisplayPath(resticNativeAddress(root, path), snapshot.source) : pathWithinJob(path, root);
+}
+
 interface SnapshotRowActions {
 	browse(snapshot: Snapshot, root: SnapshotRoot): void;
+	compare(snapshot: Snapshot): void;
+	restoreFile(snapshot: Snapshot, path: string): void;
 	restore(snapshot: Snapshot): void;
 	remove(snapshot: Snapshot): void;
 }
@@ -169,6 +270,7 @@ interface SnapshotRowProps {
 	// job isn't known here) show their recorded paths instead.
 	job?: BackupJob;
 	ready: boolean;
+	compare: CompareChoice;
 	actions: SnapshotRowActions;
 }
 
@@ -179,7 +281,7 @@ interface SnapshotRowProps {
 // on each poll, so the snapshot is compared by value rather than by
 // reference. Everything the row shows must come from these props (or from
 // t(), which only changes with a page reload); anything else would go stale.
-const SnapshotRow = memo(function SnapshotRow({ snapshot, job, ready, actions }: SnapshotRowProps) {
+const SnapshotRow = memo(function SnapshotRow({ snapshot, job, ready, compare, actions }: SnapshotRowProps) {
 	return <article className="snapshot-row" data-snapshot-id={snapshot.id}>
 		<span className="snapshot-machine" title={snapshot.machineLabel || undefined}>{snapshot.machineLabel || t("ui.restore.unknownComputer")}</span>
 		<time>{snapshotTime(snapshot.timestamp)}</time>
@@ -194,9 +296,12 @@ const SnapshotRow = memo(function SnapshotRow({ snapshot, job, ready, actions }:
 			return snapshot.nativeRootType === "f" || snapshot.fileRootIds?.includes(root.nativeRootId)
 				? <Tooltip key={root.nativeRootId} content={t("ui.restore.fileSourceBrowseUnavailable")}><button className="btn sm snapshot-browse-unavailable" aria-label={label} aria-disabled="true">{label}</button></Tooltip>
 				: <button key={root.nativeRootId} className="btn sm" disabled={!ready} onClick={() => actions.browse(snapshot, root)}>{label}</button>;
-		})}<button className="btn sm restore-button" onClick={() => actions.restore(snapshot)}>{t("ui.pages.restore.restore")}</button><Tooltip content={t("ui.pages.restore.delete.snapshot")}><button className="btn ghost-icon danger-hover" aria-label={t("ui.pages.restore.delete")} onClick={() => actions.remove(snapshot)}><Icon name="trash" size={15} /></button></Tooltip></span>
+		})}{compare === "ready"
+			? <button className="btn sm" disabled={!ready} onClick={() => actions.compare(snapshot)}>{t("ui.compare.action")}</button>
+			: <Tooltip content={compare === "kopiaFile" ? t("ui.compare.kopiaFile") : t("ui.compare.nothingToCompare")}><button className="btn sm snapshot-compare-unavailable" aria-label={t("ui.compare.action")} aria-disabled="true">{t("ui.compare.action")}</button></Tooltip>
+		}<button className="btn sm restore-button" onClick={() => actions.restore(snapshot)}>{t("ui.pages.restore.restore")}</button><Tooltip content={t("ui.pages.restore.delete.snapshot")}><button className="btn ghost-icon danger-hover" aria-label={t("ui.pages.restore.delete")} onClick={() => actions.remove(snapshot)}><Icon name="trash" size={15} /></button></Tooltip></span>
 	</article>;
-}, (previous, next) => previous.ready === next.ready && previous.job === next.job && previous.actions === next.actions &&
+}, (previous, next) => previous.ready === next.ready && previous.compare === next.compare && previous.job === next.job && previous.actions === next.actions &&
 	(previous.snapshot === next.snapshot || JSON.stringify(previous.snapshot) === JSON.stringify(next.snapshot)));
 
 export default function Restore() {
@@ -209,6 +314,9 @@ function RestoreRoute() {
     const toast = useToast();
     const [repos, setRepos] = useState<Repository[] | null>(null);
     const [engines, setEngines] = useState<EngineDescriptor[]>([]);
+	// The system Replicaro runs on, which decides how a destination and the
+	// names in it are written (see restoreNames.ts).
+	const [serverOS, setServerOS] = useState("");
 	// Jobs only supply names and current sources for managed-snapshot labels.
 	// A failed load falls back to recorded paths; it never blocks Restore.
 	const [jobs, setJobs] = useState<BackupJob[] | null>(null);
@@ -238,9 +346,16 @@ function RestoreRoute() {
 	const snapshotSessionCacheRef = useRef(new Map<string, Snapshot[]>());
 	const snapshotRequestControllerRef = useRef<{ repositoryID: string; controller: AbortController } | null>(null);
 	const directlySelectedRouteRef = useRef("");
+	// The backup whose Compare was pressed, with the backups it can be compared
+	// with as they were then, so a refresh of the list doesn't move the pickers.
+	const [comparing, setComparing] = useState<{ snapshot: Snapshot; group: Snapshot[] } | null>(null);
     const [restoring, setRestoring] = useState<RestoreChoice | null>(null);
     const [restoreTarget, setRestoreTarget] = useState("");
     const [conflictMode, setConflictMode] = useState("always");
+	// The restore dialog has two steps: the destination, then the review that
+	// names where everything will end up. Only the review sends the restore.
+	// That confirmation is a product decision; don't let the first step send it.
+	const [reviewingRestore, setReviewingRestore] = useState(false);
     const [restoreBusy, setRestoreBusy] = useState(false);
 	// Set when the backend refused the selected item's name: the clean folder
 	// to offer instead, or "" when there is none to offer.
@@ -254,6 +369,18 @@ function RestoreRoute() {
 	const [metadataStage, setMetadataStage] = useState<MetadataPreparationStatus["stage"]>("");
 	const [completeHeaderListing, setCompleteHeaderListing] = useState(false);
 	const [forcingMetadata, setForcingMetadata] = useState(false);
+	// The selected vault's File History cache can't be used (see
+	// MetadataCacheNotice). cacheRetryRef marks the load started by the
+	// notice's Retry, the only one that counts towards offering the delete.
+	const cache = useMetadataCacheProblem(selected);
+	const { failed: cacheFailed, answered: cacheAnswered, loaded: cacheLoaded } = cache;
+	const cacheRetryRef = useRef(false);
+	const [cacheRetrying, setCacheRetrying] = useState(false);
+	const mountedRef = useRef(false);
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => { mountedRef.current = false; };
+	}, []);
 	const restoreReviewSession = useRef(0);
 	const restoreSubmissionGeneration = useRef(0);
 	const restoreSubmissionOwner = useRef<{ session: number; generation: number } | null>(null);
@@ -305,15 +432,16 @@ function RestoreRoute() {
 				if (!controller.signal.aborted && repositoryGenerationRef.current === generation) setJobs(nextJobs);
 			})
 			.catch(() => undefined);
-		Promise.all([getRepositories(controller.signal), getEngines()])
-            .then(([nextRepos, engineResponse]) => {
+		Promise.all([getRepositories(controller.signal), getEngines(), getPlatform()])
+            .then(([nextRepos, engineResponse, platform]) => {
 				if (controller.signal.aborted || repositoryGenerationRef.current !== generation) return;
                 setRepos(nextRepos);
                 setEngines(engineResponse.engines);
+				setServerOS(platform.os);
             })
             .catch((reason: Error) => {
 				if (controller.signal.aborted || reason.name === "AbortError" || repositoryGenerationRef.current !== generation) return;
-                setRepos([]);
+				// repos stays null: an empty list would say "No vaults yet".
                 setError(reason.message);
             });
 		return () => controller.abort();
@@ -335,6 +463,7 @@ function RestoreRoute() {
 		deleteReviewOwner.current = null;
 		setDeleting(null);
         setBrowsing(null);
+        setComparing(null);
         selectedRef.current = nextSelected;
         setSelected(nextSelected);
         setSnapshotsFor("");
@@ -369,13 +498,18 @@ function RestoreRoute() {
 
 	const loadSelectedVault = useCallback(async (repositoryID: string, action: "access" | "retry" | "force" = "access") => {
 		if (!repositoryID) return;
+		const fromCacheRetry = cacheRetryRef.current;
+		cacheRetryRef.current = false;
 		const activeController = refreshingVaultsRef.current.get(repositoryID);
 		if (activeController) {
+			// The load already running answers the Retry.
+			if (fromCacheRetry) setCacheRetrying(false);
 			if (action !== "access") {
 				if (action === "force") setForcingMetadata(true);
 				try {
 					let status = await prepareMetadata(repositoryID, action);
 					while (!activeController.signal.aborted && (status.running || status.pending)) {
+						if (selectedRef.current === repositoryID) cacheAnswered(repositoryID);
 						setMetadataState(status.index);
 						setReadySnapshotIDs((current) => readySnapshotSet(current, status.readySnapshotIds));
 						setMetadataBusy(status.running || status.pending);
@@ -386,9 +520,11 @@ function RestoreRoute() {
 						status = await getMetadataStatus(repositoryID, activeController.signal);
 					}
 					if (!activeController.signal.aborted && selectedRef.current === repositoryID) {
+						cacheAnswered(repositoryID);
 						const finalSnapshots = await refreshRestoreSnapshots(repositoryID, activeController.signal);
 						if (activeController.signal.aborted || selectedRef.current !== repositoryID) return;
 						commitSnapshots(repositoryID, finalSnapshots);
+						cacheLoaded(repositoryID);
 						setMetadataState(status.index);
 						setReadySnapshotIDs((current) => readySnapshotSet(current, status.readySnapshotIds));
 						setMetadataBusy(status.running || status.pending);
@@ -404,7 +540,9 @@ function RestoreRoute() {
 					}
 				} catch (reason) {
 					if (!activeController.signal.aborted && selectedRef.current === repositoryID && (reason as Error).name !== "AbortError") {
-						setError((reason as Error).message);
+						const problem = metadataCacheProblemOf(reason);
+						if (problem) cacheFailed(repositoryID, problem);
+						else setError((reason as Error).message);
 					}
 				} finally {
 					if (action === "force" && selectedRef.current === repositoryID) setForcingMetadata(false);
@@ -432,6 +570,10 @@ function RestoreRoute() {
 		try {
 			let status = await prepareMetadata(repositoryID, action);
 			if (!current()) return;
+			// Each of these answers came from the cache, so it can be read. Its
+			// notice goes now, not when indexing ends, or it would hide the
+			// progress.
+			cacheAnswered(repositoryID);
 			setMetadataState(status.index);
 			setReadySnapshotIDs((current) => readySnapshotSet(current, status.readySnapshotIds));
 			setMetadataBusy(status.running || status.pending);
@@ -443,6 +585,7 @@ function RestoreRoute() {
 				if (!current()) return;
 				status = await getMetadataStatus(repositoryID, controller.signal);
 				if (!current()) return;
+				cacheAnswered(repositoryID);
 				setMetadataState(status.index);
 				setReadySnapshotIDs((current) => readySnapshotSet(current, status.readySnapshotIds));
 				setMetadataBusy(status.running || status.pending);
@@ -456,6 +599,7 @@ function RestoreRoute() {
 			cached = await refreshRestoreSnapshots(repositoryID, controller.signal);
 			if (!current()) return;
 			commitSnapshots(repositoryID, cached);
+			cacheLoaded(repositoryID);
 			if (status.index.repositoryFailed) setError(t("ui.restore.refreshFailedExistingAvailable"));
 			else setError("");
 			if (action === "force") {
@@ -465,11 +609,14 @@ function RestoreRoute() {
 		} catch (reason) {
 			if (!current() || (reason as Error).name === "AbortError") return;
 			if (cached.length === 0) commitSnapshots(repositoryID, []);
-			setError((reason as Error).message);
+			const problem = metadataCacheProblemOf(reason);
+			if (problem) cacheFailed(repositoryID, problem, fromCacheRetry);
+			else setError((reason as Error).message);
 		} finally {
 			if (current()) {
 				setMetadataBusy(false);
 				setForcingMetadata(false);
+				setCacheRetrying(false);
 			}
 			if (refreshingVaultsRef.current.get(repositoryID) === controller) {
 				refreshingVaultsRef.current.delete(repositoryID);
@@ -478,7 +625,7 @@ function RestoreRoute() {
 				snapshotRequestControllerRef.current = null;
 			}
 		}
-	}, [cancelSnapshotRequest, commitSnapshots, toast]);
+	}, [cacheAnswered, cacheFailed, cacheLoaded, cancelSnapshotRequest, commitSnapshots, toast]);
 
 	useEffect(() => {
 		if (repos === null) return;
@@ -508,6 +655,7 @@ function RestoreRoute() {
 		deleteReviewOwner.current = null;
 		setDeleting(null);
 		setBrowsing(null);
+		setComparing(null);
         selectedRef.current = id;
         setSelected(id);
         setSnapshotsFor("");
@@ -528,6 +676,29 @@ function RestoreRoute() {
 		if (selected) void loadSelectedVault(selected, "retry");
 	};
 
+	// The notice's Retry loads the vault again the usual way.
+	const retryCache = () => {
+		if (!selected || cacheRetrying) return;
+		cacheRetryRef.current = true;
+		setCacheRetrying(true);
+		void loadSelectedVault(selected, "access");
+	};
+	const cacheReset = (result: "deleted" | "usable" | "blocked") => {
+		if (!selected) return;
+		if (result === "blocked") {
+			cache.blocked();
+			return;
+		}
+		// A deleted cache takes its snapshot list with it: drop the list this
+		// page kept for the vault, so the new indexing fills it from scratch.
+		if (result === "deleted") snapshotSessionCacheRef.current.delete(selected);
+		cache.cleared();
+		// The page may have been closed or moved to another vault meanwhile.
+		if (!mountedRef.current || selectedRef.current !== selected) return;
+		if (result === "deleted") commitSnapshots(selected, []);
+		void loadSelectedVault(selected, "access");
+	};
+
 	const hiddenSnapshotIDs = deletingSnapshots.repositoryId === selected ? deletingSnapshots.ids : null;
     const displayedSnapshots = snapshotsFor === selected ? snapshots?.filter((snapshot) => !hiddenSnapshotIDs?.has(snapshot.id)) ?? null : null;
 	const selectedRepository = repos?.find((repository) => repository.id === selected);
@@ -535,6 +706,11 @@ function RestoreRoute() {
 	const unmanagedSnapshotsTooltip = t("ui.restore.unmanagedSnapshotsHelp", { engine: selectedEngineLabel });
     const vaultBusy = error.trim().replace(/\s+/g, " ").toLowerCase() === "vault is busy with another operation";
     const availableDays = useMemo(() => new Set((displayedSnapshots ?? []).map((snapshot) => dateKey(snapshot.timestamp))), [displayedSnapshots]);
+	// Not limited to the day the calendar filters by: the neighbouring backup is
+	// often from another day.
+	const compareGroups = useMemo(() => comparableSnapshots(displayedSnapshots ?? []), [displayedSnapshots]);
+	const compareChoice = (snapshot: Snapshot): CompareChoice => snapshot.nativeRootType === "f" ? "kopiaFile"
+		: (compareGroups.get(snapshot.compareGroup ?? "")?.length ?? 0) > 1 ? "ready" : "none";
 	const dateFiltered = (displayedSnapshots ?? []).filter((snapshot) => !dateFilter || dateKey(snapshot.timestamp) === dateFilter);
 	const managedSnapshots = dateFiltered.filter((snapshot) => snapshot.presentation === "managed");
 	const unmanagedSnapshots = dateFiltered.filter((snapshot) => snapshot.presentation !== "managed");
@@ -612,7 +788,11 @@ function RestoreRoute() {
 			.catch((reason: Error) => {
 				if (browseGenerationRef.current !== generation || controller.signal.aborted || reason.name === "AbortError") return;
                 setEntries([]);
-                toast("error", reason.message);
+				const problem = metadataCacheProblemOf(reason);
+				if (problem) {
+					setBrowsing(null);
+					cacheFailed(selected, problem);
+				} else toast("error", reason.message);
 			})
 			.finally(() => {
 				if (browseRequestRef.current?.generation === generation) browseRequestRef.current = null;
@@ -660,6 +840,7 @@ function RestoreRoute() {
 		restoreSubmissionOwner.current = null;
 		setRestoreBusy(false);
 		setNameRefusalFolder(null);
+		setReviewingRestore(false);
 		setRestoring({ kind: "snapshot", repositoryId: selected, snapshot, path, nativeRootId });
         setRestoreTarget("");
         setConflictMode(defaultConflictMode(selectedRepository, engines));
@@ -673,6 +854,11 @@ function RestoreRoute() {
 		setNameRefusalFolder(null);
 		setRestoring(null);
 		return true;
+	};
+
+	const backToRestoreDestination = () => {
+		setNameRefusalFolder(null);
+		setReviewingRestore(false);
 	};
 
 	// The restore runs in the background once the backend has queued it. The
@@ -723,6 +909,13 @@ function RestoreRoute() {
         }
     };
 
+	const openCompare = (snapshot: Snapshot) => {
+		const group = compareGroups.get(snapshot.compareGroup ?? "");
+		if (selected && group && group.length > 1) setComparing({ snapshot, group });
+	};
+	const comparingSnapshot = comparing?.snapshot;
+	const comparingPathLabel = useCallback((path: string) => comparingSnapshot ? comparedPathLabel(comparingSnapshot, path) : path, [comparingSnapshot]);
+
 	const openDelete = (snapshot: Snapshot) => {
 		if (!selected) return;
 		const review = { repositoryId: selected, snapshot, session: restoreReviewSession.current };
@@ -734,10 +927,15 @@ function RestoreRoute() {
 	// action object that never changes and always calls the current handlers.
 	const snapshotRowHandlers = useRef<SnapshotRowActions | null>(null);
 	useLayoutEffect(() => {
-		snapshotRowHandlers.current = { browse: openBrowse, restore: openRestore, remove: openDelete };
+		snapshotRowHandlers.current = {
+			browse: openBrowse, compare: openCompare, restore: openRestore, remove: openDelete,
+			restoreFile: (snapshot, path) => openRestore(snapshot, path, snapshot.sourceRoots?.[0]?.nativeRootId),
+		};
 	});
 	const snapshotRowActions = useMemo<SnapshotRowActions>(() => ({
 		browse: (snapshot, root) => snapshotRowHandlers.current?.browse(snapshot, root),
+		compare: (snapshot) => snapshotRowHandlers.current?.compare(snapshot),
+		restoreFile: (snapshot, path) => snapshotRowHandlers.current?.restoreFile(snapshot, path),
 		restore: (snapshot) => snapshotRowHandlers.current?.restore(snapshot),
 		remove: (snapshot) => snapshotRowHandlers.current?.remove(snapshot),
 	}), []);
@@ -854,10 +1052,6 @@ function RestoreRoute() {
 	// header is a UI hint here; backend fresh discovery remains authoritative.
 	const restoringFileRoot = restoring?.path === "" && restoring.snapshot.nativeRootType === "f" &&
 		repos?.find((repo) => repo.id === restoring.repositoryId)?.engine === "kopia";
-	// Browse offers Restore file only for files. Kopia can restore a selected
-	// file only into a folder that already exists, so the hint says so.
-	const restoringKopiaSelectedFile = Boolean(restoring?.path) &&
-		repos?.find((repo) => repo.id === restoring?.repositoryId)?.engine === "kopia";
 
 	const crumbs = browsePath.split("/").filter(Boolean);
 	// Only the native source association can make an archive breadcrumb Windows-like.
@@ -876,9 +1070,17 @@ function RestoreRoute() {
 	const browseFolderLabel = !browsing ? ""
 		: lastCrumb === undefined ? browsingJob ? browsingJob.name : displayPath(browsing.root.path) || "/"
 		: associatedWindowsBreadcrumb && crumbs.length === 1 && !browsingJob ? `${lastCrumb}:` : lastCrumb;
+	const comparingJob = comparing ? managedSnapshotJob(comparing.snapshot, jobs) : undefined;
 	const restoringJob = restoring ? managedSnapshotJob(restoring.snapshot, jobs) : undefined;
 	const restoringOriginalItems = restoring ? restoreOriginalItems(restoring, restoringJob) : [];
 	const restoringOriginalLocations = restoringOriginalItems.length ? originalLocations(restoringOriginalItems) : undefined;
+	const restoringEngine = restoring ? repos?.find((repo) => repo.id === restoring.repositoryId)?.engine ?? "" : "";
+	const restoringConflictModes = restoring ? restoreCapability(repos?.find((repo) => repo.id === restoring.repositoryId), engines)?.conflictModes ?? [] : [];
+	const restoringConflictMode = restoringConflictModes.find((mode) => mode.id === conflictMode);
+	const review = restoring && reviewingRestore ? restoreReview(restoring, restoringJob, restoringEngine, restoreTarget, serverOS, readySnapshotIDs.has(restoring.snapshot.id)) : null;
+	// The place the folder offered after a refused name would be restored to.
+	const offeredFolder = restoring && nameRefusalFolder
+		? restoreReview({ ...restoring, path: nameRefusalFolder, folder: true }, restoringJob, restoringEngine, restoreTarget, serverOS, readySnapshotIDs.has(restoring.snapshot.id)).rows[0] : undefined;
 	// Browse for a whole file root picks a folder; the box then gets the
 	// file's own name after it.
 	const restoringFileName = restoringFileRoot && restoring
@@ -892,7 +1094,9 @@ function RestoreRoute() {
                 <p className="page-desc">{t("ui.pages.restore.find.the.snapshot.you.need.then.browse.or.restore.it")}</p>
             </header>
 
-            {repos === null && <div className="inline-notice" role="status"><span className="spinner" /> {t("ui.pages.restore.loading.vaults")}</div>}
+            {repos === null && (error
+				? <div className="inline-error" role="alert">{error}</div>
+				: <div className="inline-notice" role="status"><span className="spinner" /> {t("ui.pages.restore.loading.vaults")}</div>)}
             {repos !== null && repos.length === 0 && (
                 <EmptyState icon="camera" title={t("ui.pages.restore.no.vaults.yet")}>
                     <p>{renderMessage("ui.restore.addVaultBeforeBrowsing", { link: <Link to="/protect">{t("ui.pages.restore.add.a.vault")}</Link> })}</p>
@@ -914,7 +1118,7 @@ function RestoreRoute() {
                                 {selectedDate ? formatDisplayDate(selectedDate, { month: "short", day: "numeric", year: "numeric" }) : t("ui.restore.filterByDate")}
                             </button>
 	                            {dateFilter && <button className="text-button clear-filter" onClick={clearDate}>{t("ui.pages.restore.clear")}</button>}
-							<Tooltip content={SNAPSHOT_HISTORY_TOOLTIP()}><button className="btn" aria-label={t("ui.pages.restore.refresh.snapshot.history")} disabled={forcingMetadata} onClick={forceRefresh}>
+							<Tooltip content={SNAPSHOT_HISTORY_TOOLTIP()}><button className="btn" aria-label={t("ui.pages.restore.refresh.snapshot.history")} disabled={forcingMetadata || cache.problem !== null} onClick={forceRefresh}>
 								{forcingMetadata && <span className="spinner" />}{t("ui.pages.restore.refresh.snapshot.history")}
 							</button></Tooltip>
 	                        </>}
@@ -947,7 +1151,11 @@ function RestoreRoute() {
                         </div>
                     )}
 
-			                    {selected && <>
+			                    {selected && cache.problem && <>
+									<MetadataCacheNotice repositoryId={selected} vaultName={selectedRepository?.name ?? ""} problem={cache.problem} failedRetries={cache.failedRetries} retrying={cacheRetrying} onRetry={retryCache} onReset={cacheReset} />
+									<EmptyState icon="camera" title={t("ui.metadataCache.restoreUnavailableTitle")}><p>{t("ui.metadataCache.restoreUnavailableBody")}</p></EmptyState>
+								</>}
+			                    {selected && !cache.problem && <>
 			                        {displayedSnapshots === null && <div className="inline-notice" role="status"><span className="spinner" /> {t("ui.pages.restore.preparing.backup.data")}</div>}
 							{displayedSnapshots !== null && <MetadataIndexNotice active={metadataBusy} paused={metadataPaused} stage={metadataStage} completeHeaderListing={completeHeaderListing} state={metadataState} />}
 							{metadataState?.repositoryFailed && <div className="inline-notice" role="status">{t("ui.restore.refreshFailedExistingAvailable")} <Tooltip content={SNAPSHOT_HISTORY_TOOLTIP()}><button className="btn" aria-label={t("ui.pages.restore.refresh.snapshot.history")} disabled={forcingMetadata} onClick={forceRefresh}>{t("ui.pages.restore.refresh.snapshot.history")}</button></Tooltip></div>}
@@ -979,7 +1187,7 @@ function RestoreRoute() {
                                             <span className="snapshot-header-spacer" />
                                         </div>
                                         {group.items.map((snapshot) => (
-											<SnapshotRow key={snapshot.id} snapshot={snapshot} job={managedSnapshotJob(snapshot, jobs)} ready={readySnapshotIDs.has(snapshot.id)} actions={snapshotRowActions} />
+											<SnapshotRow key={snapshot.id} snapshot={snapshot} job={managedSnapshotJob(snapshot, jobs)} ready={readySnapshotIDs.has(snapshot.id)} compare={compareChoice(snapshot)} actions={snapshotRowActions} />
                                         ))}
                                     </div>
                                 </section>
@@ -1004,7 +1212,7 @@ function RestoreRoute() {
 										<header><strong>{friendlyDate(group.snapshot.timestamp)}</strong><span>{fullDate(group.snapshot.timestamp)}</span></header>
 										<div>
 											<div className="snapshot-table-header"><span>{t("ui.pages.restore.computer")}</span><span>{t("ui.pages.restore.time")}</span><span>{t("ui.pages.restore.source")}</span><span>{t("ui.pages.restore.size")}</span><span className="snapshot-header-spacer" /></div>
-											{group.items.map((snapshot) => <SnapshotRow key={snapshot.id} snapshot={snapshot} ready={readySnapshotIDs.has(snapshot.id)} actions={snapshotRowActions} />)}
+											{group.items.map((snapshot) => <SnapshotRow key={snapshot.id} snapshot={snapshot} ready={readySnapshotIDs.has(snapshot.id)} compare={compareChoice(snapshot)} actions={snapshotRowActions} />)}
 										</div>
 									</section>
 								</div>))}
@@ -1094,8 +1302,26 @@ function RestoreRoute() {
                 </Modal>
             )}
 
-            {restoring && (
-                <Modal title={t("ui.pages.restore.restore.snapshot")} onClose={dismissRestore}>
+			{/* Before the restore dialog, which opens on top of it: closing that
+			    one returns to the comparison instead of running it again. */}
+			{comparing && selectedRepository && <CompareBackupsDialog
+				repositoryId={selectedRepository.id}
+				engineName={selectedEngineLabel}
+				vaultName={selectedRepository.name}
+				title={t("ui.compare.subject", {
+					source: comparingJob ? firstStrongIsolate(comparingJob.name) : ltrIsolate(snapshotSourceLabel(comparing.snapshot)),
+					vault: firstStrongIsolate(selectedRepository.name),
+				})}
+				snapshots={comparing.group}
+				snapshot={comparing.snapshot}
+				downloads={!selectedRepository.coldStorage}
+				pathLabel={comparingPathLabel}
+				onRestoreFile={snapshotRowActions.restoreFile}
+				onClose={() => setComparing(null)}
+			/>}
+
+            {restoring && !review && (
+                <Modal key="destination" title={t("ui.pages.restore.restore.snapshot")} onClose={dismissRestore}>
 					<fieldset className="modal-workflow-fields" disabled={restoreBusy}>
                     <><div className="snapshot-modal-id">{restoring.snapshot.id.slice(0, 12)}</div>{restoringJob
 						? <Tooltip content={jobSourceTooltip(restoringJob)}><div className="snapshot-modal-meta mono" aria-label={snapshotMeta(restoring.snapshot, restoringJob)}>{snapshotMeta(restoring.snapshot, restoringJob)}</div></Tooltip>
@@ -1105,16 +1331,29 @@ function RestoreRoute() {
 						<span>{restoringFileRoot ? t("ui.pages.restore.destination.file") : t("ui.pages.restore.destination.folder")}</span>
 						{restoringFileRoot
 							? <DirectoryField value={restoreTarget} onChange={setRestoreTarget} ariaLabel={t("ui.pages.restore.destination.file")} originalLocations={restoringOriginalLocations} fileName={restoringFileName} />
-							: <DirectoryField value={restoreTarget} onChange={setRestoreTarget} ariaLabel={t("ui.pages.restore.destination.folder")} placeholder={restoringKopiaSelectedFile ? t("ui.restore.chooseExistingFolder") : undefined} originalLocations={restoringOriginalLocations} />}
+							: <DirectoryField value={restoreTarget} onChange={setRestoreTarget} ariaLabel={t("ui.pages.restore.destination.folder")} placeholder={t("ui.pages.findfile.choose.a.new.or.existing.destination")} originalLocations={restoringOriginalLocations} />}
 						{restoringFileRoot && <small>{t("ui.pages.restore.enter.the.full.destination.path.including.the.filename")}</small>}
                     </label>
-                    {(restoreCapability(repos?.find((repo) => repo.id === restoring.repositoryId), engines)?.conflictModes.length ?? 0) > 1 &&
-						<label className="field restore-conflict-field"><span>{t("ui.pages.restore.should.existing.files.in.destination.be.overwritten")}</span><select value={conflictMode} onChange={(event) => setConflictMode(event.target.value)}>{restoreCapability(repos?.find((repo) => repo.id === restoring.repositoryId), engines)?.conflictModes.map((mode) => <option key={mode.id} value={mode.id}>{restoreConflictModeLabel(mode)}</option>)}</select></label>}
+                    {restoringConflictModes.length > 1 &&
+						<label className="field restore-conflict-field"><span>{t("ui.pages.restore.should.existing.files.in.destination.be.overwritten")}</span><select value={conflictMode} onChange={(event) => setConflictMode(event.target.value)}>{restoringConflictModes.map((mode) => <option key={mode.id} value={mode.id}>{restoreConflictModeLabel(mode)}</option>)}</select></label>}
 					</fieldset>
-					{nameRefusalFolder !== null && <div className="inline-error" role="alert">{t("ui.restore.selectionNameInvalid")}{nameRefusalFolder && <> <button type="button" className="btn" disabled={restoreBusy} onClick={restoreContainingFolder}>{t("ui.restore.restoreContainingFolder")}</button> <strong className="mono"><bdi dir="ltr">/{nameRefusalFolder}</bdi></strong></>}</div>}
-					<div className="modal-footer"><button className="btn" disabled={restoreBusy} onClick={dismissRestore}>{t("ui.pages.restore.cancel")}</button><button className="btn primary" disabled={restoreBusy || !restoreTarget} onClick={() => void doRestore()}>{restoreBusy && <span className="spinner" />}<Icon name="restore" size={14} />{t("ui.pages.restore.restore")}</button></div>
+					<div className="modal-footer"><button className="btn" disabled={restoreBusy} onClick={dismissRestore}>{t("ui.pages.restore.cancel")}</button><button className="btn primary" disabled={restoreBusy || !restoreTarget} onClick={() => setReviewingRestore(true)}><Icon name="restore" size={14} />{t("ui.pages.restore.restore")}</button></div>
                 </Modal>
             )}
+			{/* A dialog of its own (its key), so the focus moves into it as it
+			    does for every dialog that opens. */}
+			{restoring && review && <Modal key="review" title={t("ui.pages.findfile.review.restore")} wide onClose={dismissRestore}>
+				<div className="restore-review-id">{restoring.snapshot.id.slice(0, 12)}</div>
+				<div className="snapshot-modal-meta mono">{takenLine(restoring.snapshot)}</div>
+				{review.severalSources && <p className="muted modal-intro">{t("ui.restore.severalSourcesKeepPaths")}</p>}
+				{review.layoutMayDiffer && <p className="muted modal-intro">{t("ui.restore.layoutMayDiffer")}</p>}
+				<div className="find-confirm-list">{review.rows.map((row, index) => <div className="find-confirm-row" key={index}><Icon name={row.isDir ? "folder" : "file"} size={15} /><span><strong className="find-confirm-source"><bdi dir="ltr">{row.source}</bdi></strong><RestoredToLine to={row.to} /></span></div>)}</div>
+				{restoringConflictModes.length > 1 && restoringConflictMode && <p className="muted restore-review-overwrite">{t("ui.pages.findfile.should.existing.files.be.overwritten")} <strong>{restoreConflictModeLabel(restoringConflictMode)}</strong></p>}
+				{nameRefusalFolder !== null && <div className="inline-error" role="alert">{t("ui.restore.selectionNameInvalid")}{offeredFolder && <> <button type="button" className="btn" disabled={restoreBusy} onClick={restoreContainingFolder}>{t("ui.restore.restoreContainingFolder")}</button> <strong className="mono"><bdi dir="ltr">/{nameRefusalFolder}</bdi></strong><RestoredToLine to={offeredFolder.to} /></>}</div>}
+				{/* The second click of a double-click on the first step's Restore can
+				    land on this button; it must not confirm what nobody has read. */}
+				<div className="modal-footer"><button className="btn" disabled={restoreBusy} onClick={backToRestoreDestination}>{t("ui.findFile.back")}</button><button className="btn primary" disabled={restoreBusy} onClick={(event) => { if (event.detail < 2) void doRestore(); }}>{restoreBusy && <span className="spinner" />}<Icon name="restore" size={14} />{t("ui.pages.restore.restore")}</button></div>
+			</Modal>}
         </div>
     );
 }

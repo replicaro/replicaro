@@ -1,4 +1,5 @@
 import { formatDisplayDateTime, getEffectiveLocale, t } from "../i18n";
+import type { RestoredTo } from "../restoreNames";
 import {
     cloneElement,
     createContext,
@@ -132,6 +133,7 @@ const paths: Record<string, ReactNode> = {
         <path d="M4 20h4l11-11a2.1 2.1 0 0 0-3-3L5 17zM13.5 7.5l3 3" />
     ),
     chevron: <path d="M9 6l6 6-6 6" />,
+    menu: <path d="M4 7h16M4 12h16M4 17h16" />,
     x: <path d="M6 6l12 12M18 6L6 18" />,
 	checkCircle: (
 		<>
@@ -435,6 +437,17 @@ export function SaveChangesDialog({
                 </button>
             </div>
         </Modal>
+    );
+}
+
+// Where an item of a restore review ends up (see RestoredTo). The path keeps
+// its exact spacing and reads left to right on every page.
+export function RestoredToLine({ to }: { to: RestoredTo }) {
+    return (
+        <span className="restored-to">
+            {to.as === "contents" ? t("ui.restore.contentsRestoredTo") : to.as === "item" ? t("ui.restore.itemRestoredTo") : t("ui.pages.findfile.destination")}{" "}
+            <strong className="mono"><bdi dir="ltr">{to.path}</bdi></strong>
+        </span>
     );
 }
 

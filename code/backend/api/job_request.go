@@ -18,6 +18,7 @@ type JobRequest struct {
 	SkipNoBackupFolders     bool                  `json:"skipNoBackupFolders"`
 	SkipCacheDirFolders     bool                  `json:"skipCacheDirFolders"`
 	SkipMarkerFileName      string                `json:"skipMarkerFileName"`
+	SkipCloudOnlyFiles      bool                  `json:"skipCloudOnlyFiles"`
 	Tag                     string                `json:"tag"`
 	BeforeScriptPath        string                `json:"beforeScriptPath"`
 	BeforeScriptMustSucceed bool                  `json:"beforeScriptMustSucceed"`

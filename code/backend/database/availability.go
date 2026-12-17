@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/local/replicaro/operationlog"
 	"github.com/local/replicaro/schedulevalue"
+	"github.com/local/replicaro/storageidentity"
 )
 
 const (
@@ -33,6 +34,16 @@ const (
 	// UnavailableIssueAfter since the first missed scheduled run. It is an
 	// admission result reason only, never a persisted availability reason.
 	AvailabilityReasonUnavailableTooLong = "unavailable_30_days"
+
+	// AvailabilityReasonResticLinkedSource marks a Restic target that can't run
+	// because the source folder is itself a symbolic link, and
+	// AvailabilityReasonJunctionSource a target of either engine whose source
+	// folder is a Windows junction or a volume mounted in a folder. Like the
+	// reason above they are admission result reasons only, never persisted
+	// availability reasons: they tell the executor which message to fail the
+	// operation with.
+	AvailabilityReasonResticLinkedSource = "restic_linked_source"
+	AvailabilityReasonJunctionSource     = "junction_source"
 )
 
 // UnavailableIssueAfter is how long a paused scheduled occurrence may wait
@@ -68,6 +79,12 @@ type StorageAvailabilityObservation struct {
 	// storage validation error show up as a failed attempt through the normal
 	// executor, with no extra status or retry state.
 	ConclusiveFailure bool
+	// FolderLink is set on an available source whose folder is itself a link,
+	// and says which kind (storageidentity.FolderLinkSymbolic or
+	// FolderLinkJunction). It is never persisted. The source is one observation
+	// shared by all of the job's targets, but what a link means depends on the
+	// engine, so admission settles it per target (sourceObservationForEngine).
+	FolderLink string
 	// Conversion is set only for an available source whose binding is still
 	// in the legacy format; the admission transaction applies it. Admission
 	// never writes the alias (resolved_source_path): there is no automatic
@@ -170,6 +187,49 @@ func validateAvailabilityObservation(value StorageAvailabilityObservation, now t
 		return fmt.Errorf("source binding conversion requires an available observation")
 	}
 	return nil
+}
+
+// sourceObservationForEngine returns the source observation as it applies to
+// one target. It differs from the shared one only when the source folder is
+// itself a link that the target's engine can't back up:
+//
+//   - A symbolic link stops a Restic target. Restic would save just the link and
+//     call it a success, and retention would then delete the job's good
+//     snapshots. A Kopia target of the same job follows the link and keeps the
+//     available observation.
+//   - A Windows junction, or a volume mounted in a folder, stops every target.
+//     Restic treats it like a symbolic link and Kopia can't read it.
+//
+// storageavailability.linkedSourceError applies the same rule when a job is
+// saved and right before the engine starts.
+//
+// Reporting it as a conclusive source failure reuses what such failures
+// already get: the operation fails visibly before hooks, native work and
+// retention, the schedule moves on, and the target's stored source state makes
+// the job card offer Update job source. It must not become a pause, because
+// waiting never turns a link back into a folder.
+func sourceObservationForEngine(source StorageAvailabilityObservation, engine string) StorageAvailabilityObservation {
+	if source.FolderLink == "" || source.FolderLink == storageidentity.FolderLinkSymbolic && engine != "restic" {
+		return source
+	}
+	return StorageAvailabilityObservation{
+		State: StorageUnknown, ReasonCode: AvailabilityReasonObservationFailed,
+		CheckedAt: source.CheckedAt, ConclusiveFailure: true, FolderLink: source.FolderLink,
+	}
+}
+
+// sourceFailureReason is the admission result reason for a conclusive source
+// failure. A refused link is stored under a reason the database already knows
+// and gets its own one here, so the executor can say what is wrong.
+func sourceFailureReason(source StorageAvailabilityObservation) string {
+	switch source.FolderLink {
+	case storageidentity.FolderLinkSymbolic:
+		return AvailabilityReasonResticLinkedSource
+	case storageidentity.FolderLinkJunction:
+		return AvailabilityReasonJunctionSource
+	default:
+		return source.ReasonCode
+	}
 }
 
 // applySourceObservation applies a source observation to the job row. The only
@@ -658,7 +718,8 @@ func CoordinateScheduledAdmission(db *sql.DB, request ScheduledAdmissionRequest)
 		// Preliminary target observations only record availability. A vault
 		// always runs at its registered location; destination proof happens
 		// later, once per operation, under the vault lock.
-		if err := updatePairObservations(tx, request.JobID, target.repositoryID, request.Source, observation, now); err != nil {
+		if err := updatePairObservations(tx, request.JobID, target.repositoryID,
+			sourceObservationForEngine(request.Source, target.engine), observation, now); err != nil {
 			return nil, err
 		}
 	}
@@ -797,6 +858,7 @@ func CoordinateScheduledAdmission(db *sql.DB, request ScheduledAdmissionRequest)
 	}
 	for _, target := range resultTargets {
 		observation := targetObservations[target.repositoryID]
+		pairSource := sourceObservationForEngine(request.Source, target.engine)
 		result := TargetAdmissionResult{RepositoryID: target.repositoryID}
 		if !enabled {
 			result.Status = AdmissionPaused
@@ -832,7 +894,7 @@ func CoordinateScheduledAdmission(db *sql.DB, request ScheduledAdmissionRequest)
 			results = append(results, result)
 			continue
 		}
-		if observation.State != StorageAvailable && !request.Source.ConclusiveFailure && !observation.ConclusiveFailure {
+		if observation.State != StorageAvailable && !pairSource.ConclusiveFailure && !observation.ConclusiveFailure {
 			result.Status = AdmissionStorageUnavailable
 			result.ReasonCode = observation.ReasonCode
 			if unavailableIssueDue(target.firstDeferredDueAt, now) {
@@ -878,9 +940,9 @@ func CoordinateScheduledAdmission(db *sql.DB, request ScheduledAdmissionRequest)
 			return nil, err
 		}
 		result.OperationID = operationID
-		result.RequiresSourceFailureCheck = request.Source.ConclusiveFailure
-		if request.Source.ConclusiveFailure {
-			result.ReasonCode = request.Source.ReasonCode
+		result.RequiresSourceFailureCheck = pairSource.ConclusiveFailure
+		if pairSource.ConclusiveFailure {
+			result.ReasonCode = sourceFailureReason(pairSource)
 		} else if observation.ConclusiveFailure {
 			result.RequiresTargetFailureCheck = true
 			result.ReasonCode = observation.ReasonCode
@@ -1315,17 +1377,18 @@ func AdmitManualBackupTargets(db *sql.DB, request ManualAdmissionRequest) ([]Tar
 		}
 		// Destination proof happens later, in full admission under the vault
 		// lock; this only records the preliminary availability observation.
-		if err := updatePairObservations(tx, request.JobID, repositoryID, request.Source, observation, now); err != nil {
+		pairSource := sourceObservationForEngine(request.Source, target.engine)
+		if err := updatePairObservations(tx, request.JobID, repositoryID, pairSource, observation, now); err != nil {
 			return nil, err
 		}
 		result := TargetAdmissionResult{RepositoryID: repositoryID}
-		if request.Source.State != StorageAvailable && !request.Source.ConclusiveFailure {
+		if pairSource.State != StorageAvailable && !pairSource.ConclusiveFailure {
 			result.Status = AdmissionStorageUnavailable
-			result.ReasonCode = request.Source.ReasonCode
+			result.ReasonCode = pairSource.ReasonCode
 			results = append(results, result)
 			continue
 		}
-		if observation.State != StorageAvailable && !request.Source.ConclusiveFailure && !observation.ConclusiveFailure {
+		if observation.State != StorageAvailable && !pairSource.ConclusiveFailure && !observation.ConclusiveFailure {
 			result.Status = AdmissionStorageUnavailable
 			result.ReasonCode = observation.ReasonCode
 			results = append(results, result)
@@ -1374,9 +1437,9 @@ func AdmitManualBackupTargets(db *sql.DB, request ManualAdmissionRequest) ([]Tar
 			return nil, err
 		}
 		result.Status = AdmissionAdmittedRegular
-		result.RequiresSourceFailureCheck = request.Source.ConclusiveFailure
-		if request.Source.ConclusiveFailure {
-			result.ReasonCode = request.Source.ReasonCode
+		result.RequiresSourceFailureCheck = pairSource.ConclusiveFailure
+		if pairSource.ConclusiveFailure {
+			result.ReasonCode = sourceFailureReason(pairSource)
 		} else if observation.ConclusiveFailure {
 			result.RequiresTargetFailureCheck = true
 			result.ReasonCode = observation.ReasonCode

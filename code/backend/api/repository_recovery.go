@@ -48,6 +48,12 @@ type ExistingVaultStorage struct {
 	FinalAdmission       bool              `json:"-"`
 	DiscoverIdentityOnly bool              `json:"-"`
 	ReviewJoin           bool              `json:"-"`
+	// ReconnectRepositoryID is the saved vault the user pressed Reconnect on.
+	// It is used only when the vault's protected root doesn't open, because
+	// then nothing in the vault says which vault this is; a root that opens
+	// always decides. It proves nothing: the engine must still open the vault
+	// with the entered password and report the saved native repository ID.
+	ReconnectRepositoryID string `json:"reconnectRepositoryId,omitempty"`
 
 	// Accepted and ignored. A Check or Connect sent by an older page or
 	// client can still carry the saved vault's UUID, and the strict decoder
@@ -91,12 +97,36 @@ func (*existingVaultAttachmentChangedError) Error() string {
 	return "the selected copy does not contain the exact current vault attachment"
 }
 
+// recoveryProfileCorruptCode marks a connection refused because a part of the
+// vault's recovery profile can't be opened, although the engine accepted the
+// password, and this computer has nothing saved that tells damage from another
+// computer's unfinished password change. A computer that has the vault saved can
+// finish the change, or repair the recovery profile (see ExistingVaultRecovery).
+// The second paragraph's way out, importing the vault after the "replicaro"
+// folder was deleted, moved or renamed, is the ordinary import of a vault without one. The
+// import makes a new recovery profile, and the backups that carry the marker of
+// a former profile are shown as unmanaged because they are older than it
+// (models.ClassifySnapshotPresentation).
+const recoveryProfileCorruptCode = "recovery_profile_corrupt"
+
+var errRecoveryProfileCorrupt = errors.New("The vault encryption password you entered opens this vault, but Replicaro can't open the whole recovery profile. The recovery profile may be corrupt, or another computer may be changing the vault encryption password. Reconnect to this vault from the computers that already use the vault. Those computers can finish the password change or repair the recovery profile.\n\nIf you no longer have those computers, delete, move, or rename the folder named \"replicaro\" that is in the vault (you will need to manually go into the vault's storage), and connect again. Replicaro will then import the vault.")
+
+func writeRecoveryProfileCorrupt(w http.ResponseWriter, err error) bool {
+	if !errors.Is(err, errRecoveryProfileCorrupt) {
+		return false
+	}
+	markSupportResponseError(w, err, false)
+	writeCodedError(w, http.StatusBadRequest, recoveryProfileCorruptCode, errRecoveryProfileCorrupt.Error())
+	return true
+}
+
 // writeExistingVaultPreviewError answers a failed connection check. Only the
-// Kopia provider message, the changed attachment of a saved vault and the Any
-// Rclone Remote checks carry a code; every other error keeps its text.
+// Kopia provider message, the changed attachment of a saved vault, the corrupt
+// recovery profile and the Any Rclone Remote checks carry a code; every other
+// error keeps its text.
 func writeExistingVaultPreviewError(w http.ResponseWriter, err error) {
 	markSupportStorageObservation(w, "vault_connect_destination", err)
-	if writeRcloneRemoteError(w, err) {
+	if writeRcloneRemoteError(w, err) || writeRecoveryProfileCorrupt(w, err) {
 		return
 	}
 	var unsupported *kopiaRcloneProviderError
@@ -133,6 +163,101 @@ var readRecoveryProfile = func(ctx context.Context, repo models.Repository) (vau
 		ReadDetailed(ctx)
 }
 
+var errWrongVaultPassword = errors.New("Replicaro vault exists but the vault encryption password you entered could not open the vault. Please check to make sure the vault encryption password was typed correctly. If you forgot your vault encryption password, there is no way to recover it and you will need to create a new vault instead.")
+
+// nativeRejectedVaultPassword reports whether the engine said that the password
+// is wrong, and not merely that the vault could not be validated. Restic has
+// its own exit code for it; Kopia only says so in its message.
+func nativeRejectedVaultPassword(engineID string, err error) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if engineID == engines.ResticID {
+		code, exited := engines.ResticExitCode(err)
+		return exited && code == engines.ResticExitWrongPassword
+	}
+	return err != nil && strings.Contains(err.Error(), "invalid repository password")
+}
+
+// readRecoveryObjectForReview reads the root (empty profileUUID) or one profile
+// and falls back to its previous copy even when the main copy can't be
+// decrypted. Its result is only for a review the user confirms; see
+// vaultprofile.Store.ReadForRecovery.
+var readRecoveryObjectForReview = func(ctx context.Context, repo models.Repository, profileUUID string) (vaultprofile.ReadResult, error) {
+	return (vaultprofile.Store{Repository: repo}).ForProfile(profileUUID).ReadForRecovery(ctx)
+}
+
+var recoveryProfilesPresent = func(ctx context.Context, repo models.Repository) (bool, error) {
+	return (vaultprofile.Store{Repository: repo}).HasProfiles(ctx, maximumExistingVaultProfiles)
+}
+
+// readRootForReview reads the root the ordinary way and goes on to the previous
+// copy only after a conclusive failure. No data and no error means that a copy
+// is there but none opens; no copy at all stays os.ErrNotExist, which leads to
+// the native import.
+func readRootForReview(ctx context.Context, repo models.Repository) (vaultprofile.ReadResult, error) {
+	result, err := readRecoveryProfileDetailed(ctx, repo)
+	if errors.Is(err, os.ErrNotExist) || !vaultprofile.IsRecoveryObjectUnusable(err) {
+		return result, err
+	}
+	return readRecoveryObjectForReview(ctx, repo, "")
+}
+
+// refuseRecoveryWhenSavedPasswordOpens is the check that tells a corrupt
+// recovery profile from a password that changed only on one side. The entered
+// password opened the native vault but not this object; if the password saved
+// on this computer opens the object, the object is fine and must never be
+// offered for replacement. The usual case is a vault password change that
+// another computer hasn't finished: its root, still under the old password,
+// carries the password-change fence.
+func refuseRecoveryWhenSavedPasswordOpens(ctx context.Context, repo, saved models.Repository, profileUUID string) error {
+	if saved.Passphrase == repo.Passphrase || saved.Passphrase == "" {
+		return nil
+	}
+	repo.ID, repo.Engine, repo.NativeRepositoryID = saved.ID, saved.Engine, saved.NativeRepositoryID
+	repo.Passphrase = saved.Passphrase
+	read, err := readRecoveryObjectForReview(ctx, repo, profileUUID)
+	if err != nil || len(read.Data) == 0 {
+		return err
+	}
+	if profileUUID != "" {
+		profile, err := vaultprofile.Parse(read.Data)
+		if err != nil {
+			return err
+		}
+		if profile.PasswordChange != nil {
+			return errVaultPasswordChangeInProgress
+		}
+		return errors.New(existingVaultCredentialStateGuidance)
+	}
+	if _, err := parseRootForReview(read, repo.Connector); err != nil {
+		return err
+	}
+	return errWrongVaultPassword
+}
+
+// parseRootForReview parses a root that a review read and refuses one that is in
+// the middle of an owner takeover or a password change.
+//
+// An owner-transfer marker in the previous copy, while the main copy can't be
+// opened, is not a takeover in progress. Publishing a root moves the marked one
+// to the previous copy, and a takeover only publishes over it after Kopia's
+// maintenance already belongs to the new owner. All that was lost is the
+// result, so the root is reviewed, and repaired, as that result: the marker's
+// target owns the vault and the marker is gone. Left in place, the marker would
+// block every computer, and nobody could remove it.
+func parseRootForReview(read vaultprofile.ReadResult, connector string) (vaultprofile.Root, error) {
+	root, err := vaultprofile.ParseRoot(read.Data, connector)
+	if err != nil {
+		return root, err
+	}
+	if read.Degraded && root.OwnerTransfer != nil {
+		root.VaultOwner.ProfileUUID = root.OwnerTransfer.ToProfileUUID
+		root.OwnerTransfer = nil
+	}
+	return root, requireStableConnectionPreviewRoot(root)
+}
+
 var recoveryNameReservationMu sync.Mutex
 
 var readRecoveryProfileDetailed = func(ctx context.Context, repo models.Repository) (vaultprofile.ReadResult, error) {
@@ -155,10 +280,18 @@ var scanRecoveryProfiles = func(ctx context.Context, repo models.Repository, sel
 		return nil, nil, nil, err
 	}
 	localCount := 0
+	unreadable := []VaultProfileChoice{}
 	err = (vaultprofile.Store{Repository: repo}).
-		ScanProfiles(ctx, maximumExistingVaultProfiles, func(profile vaultprofile.Profile, data []byte) error {
+		ScanProfilesForReview(ctx, maximumExistingVaultProfiles, func(profileUUID string, read vaultprofile.ReadResult, profile vaultprofile.Profile) error {
+			data := read.Data
+			if len(data) == 0 {
+				unreadable = append(unreadable, VaultProfileChoice{ProfileUUID: profileUUID, unreadable: true, undecryptable: read.Undecryptable})
+				return nil
+			}
 			choice := vaultProfileChoice(profile)
 			choice.SHA256 = recoverySHA256(data)
+			choice.degraded, choice.undecryptable = read.Degraded, read.Undecryptable
+			choice.passwordChange = profile.PasswordChange != nil
 			choices = append(choices, choice)
 			if profile.Attachment.ClientUUID == localClientUUID {
 				localCount++
@@ -185,17 +318,22 @@ var scanRecoveryProfiles = func(ctx context.Context, repo models.Repository, sel
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	choices = append(choices, unreadable...)
 	if selectedProfileUUID != "" && selected == nil {
-		return nil, nil, nil, fmt.Errorf("the selected profile is no longer present in this vault")
+		// The choices go with the error: a saved vault whose own profile is gone
+		// can be given a new one (previewExistingVault).
+		return choices, nil, nil, errSelectedProfileMissing
 	}
 	return choices, selected, selectedData, nil
 }
 
+var errSelectedProfileMissing = errors.New("the selected profile is no longer present in this vault")
+
 var scanConnectionProfileAttachments = func(ctx context.Context, repo models.Repository) ([]VaultProfileChoice, error) {
 	choices := make([]VaultProfileChoice, 0)
 	err := (vaultprofile.Store{Repository: repo}).
-		ScanProfiles(ctx, maximumExistingVaultProfiles, func(profile vaultprofile.Profile, _ []byte) error {
-			choices = append(choices, VaultProfileChoice{ProfileUUID: profile.ProfileUUID, Attachment: profile.Attachment})
+		ScanProfilesForReview(ctx, maximumExistingVaultProfiles, func(profileUUID string, read vaultprofile.ReadResult, profile vaultprofile.Profile) error {
+			choices = append(choices, VaultProfileChoice{ProfileUUID: profileUUID, Attachment: profile.Attachment, unreadable: len(read.Data) == 0})
 			return nil
 		})
 	return choices, err
@@ -290,6 +428,13 @@ func connectionMaintenanceMutationContext(
 				root.OwnerTransfer.ToProfileUUID != repo.ProfileUUID || root.OwnerTransfer.Phase != "reviewed" {
 				return fmt.Errorf("reviewed vault owner transition changed before Kopia maintenance mutation")
 			}
+		} else if payload.RecoverRoot {
+			// A root built anew is already in the vault at this point. A root
+			// repaired while this computer takes over its owner's profile is
+			// written right after this step, so there the state the user
+			// confirmed still has to hold, or the finished repair when a retry
+			// comes through again.
+			return verifyRecoverableConnectionRoot(admissionContext, repo, payload)
 		} else if payload.TakeoverFromClientUUID != "" && repo.IsVaultOwner {
 			rootRead, rootErr := readConnectionOwnerRootDetailed(admissionContext, repo)
 			rootData := rootRead.Data
@@ -311,24 +456,18 @@ var forceConnectedVaultMetadataRefresh = metadata.ForceRepositoryRefresh
 
 var prepareConnectedVaultStatisticsRefresh = vaultstatistics.Prepare
 
-func recoveryVisibleSnapshots(mode, profileUUID string, knownJobs map[string]bool, snapshots []models.Snapshot) []models.Snapshot {
+// recoveryVisibleSnapshots leaves out the snapshots that an imported vault will
+// hide. Only an import lists snapshots, and it has no jobs and no vault row yet:
+// repo.CreatedAt is the date its review gave it, which becomes the date of the
+// row and of the new root. So the sources that an import turns into jobs are
+// those of the backups it will show.
+func recoveryVisibleSnapshots(repo models.Repository, snapshots []models.Snapshot) []models.Snapshot {
 	visible := make([]models.Snapshot, 0, len(snapshots))
 	for _, snapshot := range snapshots {
-		if mode == "fallback" {
-			// A valid marker belongs to an existing Replicaro profile. Fallback
-			// creates a new profile and must not disclose or adopt that history.
-			if snapshot.OwnershipMarker.Status == models.SnapshotOwnershipValid {
-				continue
-			}
-			snapshot.Presentation = models.SnapshotPresentationUnmanaged
-			snapshot.ManagedJobID = ""
-		} else {
-			snapshot = models.PresentSnapshot(snapshot, profileUUID, knownJobs)
-			if snapshot.Presentation == models.SnapshotPresentationHidden {
-				continue
-			}
+		snapshot = models.PresentSnapshot(snapshot, repo, nil)
+		if snapshot.Presentation != models.SnapshotPresentationHidden {
+			visible = append(visible, snapshot)
 		}
-		visible = append(visible, snapshot)
 	}
 	return visible
 }
@@ -386,6 +525,7 @@ type ExistingVaultPreview struct {
 	LocalJobSourceKeys            map[string]string                     `json:"-"`
 	NativeFingerprint             string                                `json:"-"`
 	ProfileDegraded               bool                                  `json:"profileDegraded,omitempty"`
+	Recovery                      *ExistingVaultRecovery                `json:"recovery,omitempty"`
 	LocalJobConflicts             map[string]string                     `json:"localJobConflicts,omitempty"`
 	ReviewedLocalJobs             map[string]models.BackupJob           `json:"-"`
 	ProfileSHA256                 string                                `json:"-"`
@@ -467,6 +607,62 @@ type VaultProfileChoice struct {
 	CreatedAt        time.Time                     `json:"createdAt"`
 	VaultOwner       bool                          `json:"vaultOwner"`
 	LocalAttachment  bool                          `json:"localAttachment"`
+
+	// Scan facts for the review itself, never sent to the page. An unreadable
+	// entry has only its ProfileUUID; the review takes these out of the choices.
+	unreadable     bool
+	degraded       bool
+	undecryptable  bool
+	passwordChange bool
+}
+
+// Where a confirmed recovery takes a replaced object from.
+const (
+	recoveryFromPrevious = "previous"
+	recoveryFromSaved    = "saved"
+)
+
+// ExistingVaultRecovery is the offer to make an unreadable recovery profile
+// readable again as part of Reconnect or Connect. It covers only the root and
+// this computer's own profile, and only the one that doesn't open. Another
+// computer's profile is never repaired, replaced or deleted here, even when it
+// is unreadable too: only that computer knows what belongs in it.
+//
+// Nothing happens until the user confirms the action in the final request,
+// which must name the same action as the review repeated under the vault lock.
+// Don't turn this into an automatic repair: a main copy that doesn't open may
+// simply be encrypted with a newer password.
+type ExistingVaultRecovery struct {
+	// "repair" when every replaced object comes from its own previous copy;
+	// "create" when at least one is built anew from what this computer has
+	// saved for the vault.
+	Action string `json:"action"`
+	// True only when the root itself is built anew. A root that still opens
+	// keeps its owner.
+	BecomesVaultOwner bool `json:"becomesVaultOwner"`
+
+	// The source of each replaced object, empty when the object opens.
+	root, profile string
+}
+
+func newExistingVaultRecovery(root, profile string) *ExistingVaultRecovery {
+	if root == "" && profile == "" {
+		return nil
+	}
+	recovery := &ExistingVaultRecovery{Action: "repair", BecomesVaultOwner: root == recoveryFromSaved, root: root, profile: profile}
+	if root == recoveryFromSaved || profile == recoveryFromSaved {
+		recovery.Action = "create"
+	}
+	return recovery
+}
+
+// recoveryOf is nil-safe access for the many places that only ask whether one
+// object is being replaced.
+func recoveryOf(recovery *ExistingVaultRecovery) ExistingVaultRecovery {
+	if recovery == nil {
+		return ExistingVaultRecovery{}
+	}
+	return *recovery
 }
 
 func vaultProfileChoice(profile vaultprofile.Profile) VaultProfileChoice {
@@ -484,8 +680,8 @@ func reviewedLocalJobDefinition(job models.BackupJob) models.BackupJob {
 		RetentionMonthly: job.RetentionMonthly, RetentionYearly: job.RetentionYearly,
 		Excludes: job.Excludes, Tag: job.Tag,
 		SkipNoBackupFolders: job.SkipNoBackupFolders, SkipCacheDirFolders: job.SkipCacheDirFolders,
-		SkipMarkerFileName: job.SkipMarkerFileName,
-		BeforeScriptPath:   job.BeforeScriptPath, BeforeScriptMustSucceed: job.BeforeScriptMustSucceed,
+		SkipMarkerFileName: job.SkipMarkerFileName, SkipCloudOnlyFiles: job.SkipCloudOnlyFiles,
+		BeforeScriptPath: job.BeforeScriptPath, BeforeScriptMustSucceed: job.BeforeScriptMustSucceed,
 		AfterScriptPath: job.AfterScriptPath, AfterScriptMustSucceed: job.AfterScriptMustSucceed,
 		SourceStorageVersion:        job.SourceStorageVersion,
 		SourceStorageKey:            job.SourceStorageKey,
@@ -621,6 +817,8 @@ type ConnectExistingVaultRequest struct {
 	OwnerAction               string                           `json:"ownerAction,omitempty"`
 	UpdateExistingVault       bool                             `json:"updateExistingVault,omitempty"`
 	UpdateExistingVaultReview *ExistingVaultUpdateConfirmation `json:"updateExistingVaultReview,omitempty"`
+	// RecoveryAction confirms the reviewed ExistingVaultRecovery.Action.
+	RecoveryAction string `json:"recoveryAction,omitempty"`
 	// The bandwidth limits in whole bytes per second, 0 or left out for none.
 	// Left out of the selection digest when 0, so a retry of a connection
 	// prepared without them still matches.
@@ -698,6 +896,25 @@ func unmanagedImportSources(snapshots []models.Snapshot) ([]string, error) {
 		return left < right
 	})
 	return result, nil
+}
+
+// importSourcesMatchReview compares the sources of a fresh listing with the
+// ones the user reviewed for a pending import.
+func importSourcesMatchReview(snapshots []models.Snapshot, reviewed []string) (bool, error) {
+	sources, err := unmanagedImportSources(snapshots)
+	if err != nil {
+		return false, err
+	}
+	fresh := make([]string, 0, len(sources))
+	for _, source := range sources {
+		fresh = append(fresh, recoverySourceKey(source))
+	}
+	sort.Strings(fresh)
+	// A vault reviewed with no sources saves its roots as JSON null, which
+	// decodes to nil, while fresh is empty but not nil. slices.Equal treats the
+	// two as equal; reflect.DeepEqual doesn't, and would refuse every retry of
+	// such a connection.
+	return slices.Equal(fresh, reviewed), nil
 }
 
 func requireRecoveredJobSourcesAvailable(ctx context.Context, jobs []models.BackupJob) error {
@@ -862,7 +1079,8 @@ func prepareConnectionProfile(preview ExistingVaultPreview, repo models.Reposito
 			return connectionProfileTransition{}, fmt.Errorf("reconnect requires this computer's selected profile")
 		}
 		uploadLimit, downloadLimit := preview.Profile.VaultPreferences.BandwidthLimits()
-		if preview.Profile.VaultPreferences.ConcurrencyMode == repo.ConcurrencyMode &&
+		if recoveryOf(preview.Recovery).profile == "" &&
+			preview.Profile.VaultPreferences.ConcurrencyMode == repo.ConcurrencyMode &&
 			uploadLimit == repo.UploadLimitBytesPerSecond && downloadLimit == repo.DownloadLimitBytesPerSecond {
 			return connectionProfileTransition{Profile: preview.Profile}, nil
 		}
@@ -898,6 +1116,33 @@ func prepareConnectionProfile(preview ExistingVaultPreview, repo models.Reposito
 	default:
 		return connectionProfileTransition{}, fmt.Errorf("choose Join this vault, Reconnect this profile, or Force profile takeover")
 	}
+}
+
+// repairedRecoveryProfile is this computer's profile as its previous copy has
+// it, as the next revision, so that a confirmed repair really writes a main copy
+// instead of leaving the vault on the previous one.
+func repairedRecoveryProfile(previous vaultprofile.Profile, now time.Time) (vaultprofile.Profile, error) {
+	previous.Revision++
+	previous.UpdatedAt = now
+	return previous, previous.Validate()
+}
+
+// savedVaultRecoveryProfile builds this computer's profile anew from what it has
+// saved for the vault: the reviewed vault fields, the jobs, and the dormant jobs
+// the old profile carried. The profile keeps its UUID and its attachment, so the
+// saved vault stays attached to it and ownership facts naming it stay right.
+func savedVaultRecoveryProfile(db *sql.DB, repo models.Repository, now time.Time) (vaultprofile.Profile, error) {
+	jobs, err := database.ListJobsForRepository(db, repo.ID)
+	if err != nil {
+		return vaultprofile.Profile{}, err
+	}
+	dormant, err := profilesync.DormantJobs(db, repo.ID)
+	if err != nil {
+		return vaultprofile.Profile{}, err
+	}
+	computerName, _ := os.Hostname()
+	return vaultprofile.BuildProfile(repo, jobs, dormant, repo.ProfileUUID, repo.ClientUUID, repo.AttachmentGeneration, 1,
+		vaultprofile.AttachmentDisplay{ComputerName: computerName, OperatingSystem: runtime.GOOS}, time.Time{}, now)
 }
 
 type RetryExistingVaultRequest struct {
@@ -1042,6 +1287,14 @@ type connectionIntentPayload struct {
 	NativeOwnerClientUUID        string
 	UpdateExistingVault          bool
 	ExistingRepository           connectionIntentExistingRepository
+	// Set when the user confirmed a repair or a replacement of an unreadable
+	// recovery profile. The flag says that the publication of that object may
+	// replace a main copy that doesn't open; the Expected digest next to it
+	// says from what: the previous copy's digest for a repair, empty for an
+	// object built anew. They are left out otherwise, so intents saved by
+	// earlier versions and intents without a recovery look the same.
+	RecoverProfile bool `json:",omitempty"`
+	RecoverRoot    bool `json:",omitempty"`
 
 	// Decoded and ignored. Pending connections saved by earlier releases
 	// carry this key, usually empty, and the strict decoder below would
@@ -1098,8 +1351,19 @@ func validatePendingConnectionProfileAttachments(
 		}
 		return fmt.Errorf("the pending native import found unexpected vault profiles")
 	}
+	readable := make([]VaultProfileChoice, 0, len(choices))
+	for _, choice := range choices {
+		if !choice.unreadable {
+			readable = append(readable, choice)
+		} else if choice.ProfileUUID != repo.ProfileUUID && !payload.UpdateExistingVault {
+			// Same rule as at the review: only a computer that has the vault
+			// saved can tell that this isn't its own profile.
+			return errRecoveryProfileCorrupt
+		}
+	}
+	choices = readable
 	automaticSoleProfile := models.SoleProfileConnector(repo.Connector)
-	if automaticSoleProfile && payload.CreateProfile && len(choices) == 0 {
+	if automaticSoleProfile && (payload.CreateProfile || payload.RecoverProfile) && len(choices) == 0 {
 		return nil
 	}
 	if automaticSoleProfile && len(choices) != 1 {
@@ -1123,6 +1387,9 @@ func validatePendingConnectionProfileAttachments(
 		return fmt.Errorf("this computer is already attached to profile %s; pending connection cannot attach profile %s", localProfiles[0].ProfileUUID, repo.ProfileUUID)
 	}
 	if selected == nil {
+		if payload.RecoverProfile {
+			return nil // The confirmed recovery is about to write it.
+		}
 		if payload.CreateProfile && !automaticSoleProfile {
 			if len(choices) >= maximumExistingVaultProfiles {
 				return fmt.Errorf("%s", existingVaultProfileCapacityMessage)
@@ -1145,14 +1412,18 @@ func ensureConnectionProfilePublished(ctx context.Context, db *sql.DB, repo mode
 	readback, readErr := readRecoveryProfile(ctx, repo)
 	if readErr == nil {
 		actualHash := sha256.Sum256(readback.Data)
-		if !readback.Degraded && readback.Generation == "canonical" && actualHash == expectedHash {
+		// A confirmed recovery goes through the publication once more: an earlier
+		// attempt may have stopped before it replaced an unreadable previous copy.
+		if !readback.Degraded && readback.Generation == "canonical" && actualHash == expectedHash && !payload.RecoverProfile {
 			return nil
 		}
 		if !payload.PublishProfile {
 			return fmt.Errorf("the authoritative vault profile changed after review")
 		}
-	} else if !errors.Is(readErr, os.ErrNotExist) {
-		return fmt.Errorf("read authoritative vault profile before publication: %w", readErr)
+	} else if !errors.Is(readErr, os.ErrNotExist) &&
+		!(payload.RecoverProfile && vaultprofile.IsRecoveryObjectUnusable(readErr)) {
+		return fmt.Errorf("read authoritative vault profile before publication: %w",
+			vaultprofile.ExplainRecoveryProfileFailure(readErr, repo.ColdStorage))
 	}
 	if !payload.PublishProfile {
 		return fmt.Errorf("read authoritative vault profile: %w", readErr)
@@ -1165,7 +1436,7 @@ func ensureConnectionProfilePublished(ctx context.Context, db *sql.DB, repo mode
 	}
 	if err := publishRecoveryProfile(ctx, repo, payload.Profile, vaultprofile.PublishOptions{
 		OperationID: intent.PublicationOperationID, CreateOnly: payload.CreateProfile,
-		ExpectedCurrentSHA256: payload.ExpectedProfileSHA256,
+		ExpectedCurrentSHA256: payload.ExpectedProfileSHA256, ReplaceUnreadable: payload.RecoverProfile,
 	}); err != nil {
 		return fmt.Errorf("publish authoritative vault profile attachment: %w", err)
 	}
@@ -1203,6 +1474,53 @@ func verifyConnectionProfileBeforeAttachment(ctx context.Context, repo models.Re
 	return verifyCanonicalConnectionProfile(readback, repo, expectedHash)
 }
 
+// verifyRecoverableConnectionRoot checks that a root the user confirmed for
+// repair or replacement is still in the reviewed state: its main copy doesn't
+// open and its previous copy is the reviewed one (or doesn't open either). A root
+// this connection already published is fine as well, which is what a retry after
+// an interruption finds. Anything else means somebody changed the root since,
+// and the connection must be reviewed again.
+func verifyRecoverableConnectionRoot(ctx context.Context, repo models.Repository, payload connectionIntentPayload) error {
+	read, err := readRecoveryObjectForReview(ctx, repo, "")
+	if err != nil {
+		return fmt.Errorf("read vault root for pending recovery: %w", err)
+	}
+	digest := ""
+	if len(read.Data) != 0 {
+		digest = recoverySHA256(read.Data)
+	}
+	if read.Degraded || digest == "" {
+		if digest == payload.ExpectedRootSHA256 {
+			return nil
+		}
+	} else if digest == recoverySHA256(payload.Root) ||
+		len(payload.OwnerTransitionRoot) != 0 && digest == recoverySHA256(payload.OwnerTransitionRoot) {
+		return nil
+	}
+	return vaultprofile.ErrRecoveryObjectChanged
+}
+
+// stopStaleRecovery ends a confirmed recovery whose object is no longer in the
+// reviewed state, or a takeover whose root somebody else has written since, with
+// the ordinary "check the vault again" answer. It reports whether err was that.
+// The saved intent is dropped: it could never finish, and a connection that has
+// started publishing can't be cancelled, so keeping it would lock the vault on
+// this computer for good. Whatever it has written to the vault by then (this
+// computer's own profile, or the transfer root of a takeover) stays there, and
+// the next Check reviews the vault as it finds it. Kopia's connection settings go
+// back to the ones a saved vault was using; the local engine files of a vault that
+// isn't saved here are removed.
+func stopStaleRecovery(w http.ResponseWriter, db *sql.DB, intentID string, err error) bool {
+	if !errors.Is(err, vaultprofile.ErrRecoveryObjectChanged) {
+		return false
+	}
+	if dropErr := repositoryadmission.DropStaleRecoveryConnection(db, intentID); dropErr != nil {
+		_ = database.LogWarning(db, "A vault connection that has to be reviewed again could not be removed: "+dropErr.Error())
+	}
+	writeStaleVaultReview(w, staleVaultReviewMessage)
+	return true
+}
+
 func verifyPendingConnectionRoot(ctx context.Context, repo models.Repository, payload connectionIntentPayload, finalRootExpected bool) error {
 	if !engines.IsRcloneNativeLoginProvider(repo.Connector) {
 		// This retry check is for the sign-in providers' connections, whose
@@ -1210,6 +1528,9 @@ func verifyPendingConnectionRoot(ctx context.Context, repo models.Repository, pa
 		// connectors, Any Rclone Remote included, keep their existing retry
 		// checks.
 		return nil
+	}
+	if payload.RecoverRoot && !finalRootExpected {
+		return nil // Checked for every connector by verifyRecoverableConnectionRoot.
 	}
 	rootMayBePublished := payload.PublishRoot || payload.OwnerTransferFromProfileUUID != ""
 	// A pending retry is a fresh attachment admission. The earlier Check and
@@ -1302,6 +1623,16 @@ func connectionOwnerTransitionState(
 		return false, fmt.Errorf("pending vault owner transition is incomplete")
 	}
 	current, err := readConnectionOwnerRoot(ctx, repo)
+	if payload.RecoverRoot && vaultprofile.IsVaultPasswordDecryptionFailure(err) {
+		// A takeover that also repairs the root starts from a main copy that is
+		// missing or no valid record; one that can't be decrypted isn't offered
+		// to a computer without the saved vault. But the first write of the
+		// transition root can break off and leave such a main copy. The retry
+		// then goes on from the reviewed previous copy.
+		var read vaultprofile.ReadResult
+		read, err = readRecoveryObjectForReview(ctx, repo, "")
+		current = read.Data
+	}
 	if err != nil {
 		return false, err
 	}
@@ -1332,12 +1663,21 @@ func connectionOwnerTransitionState(
 		return false, nil
 	}
 	if currentDigest != payload.ExpectedRootSHA256 {
-		return false, fmt.Errorf("the reviewed vault owner changed; review the takeover again")
+		// Somebody else wrote the root since: another computer repaired one
+		// that this takeover left damaged, or the owner changed it before the
+		// takeover had written anything. None of this connection's roots fits
+		// on top of that, and it can't be cancelled anymore, so it ends like a
+		// stale recovery and the vault is checked again. The profile published
+		// for this computer stays in the vault and the new Check shows who owns
+		// the vault now; only the settings entered for this attempt have to be
+		// entered again.
+		return false, fmt.Errorf("%w: the reviewed vault owner changed", vaultprofile.ErrRecoveryObjectChanged)
 	}
 	// The final root is published under a different ID; see
 	// connectionFinalRootPublishOptions.
 	if err := publishRecoveryRoot(ctx, repo, payload.OwnerTransitionRoot, vaultprofile.PublishOptions{
 		OperationID: intent.PublicationOperationID, ExpectedCurrentSHA256: payload.ExpectedRootSHA256,
+		ReplaceUnreadable: payload.RecoverRoot,
 	}); err != nil {
 		return false, fmt.Errorf("publish reviewed vault owner transition: %w", err)
 	}
@@ -1369,8 +1709,11 @@ func connectionOwnerTransitionState(
 // retries.
 func connectionFinalRootPublishOptions(intent database.RepositoryConnectionIntent, payload connectionIntentPayload) vaultprofile.PublishOptions {
 	options := vaultprofile.PublishOptions{OperationID: intent.PublicationOperationID,
-		CreateOnly: payload.CreateRoot, ExpectedCurrentSHA256: payload.ExpectedRootSHA256}
+		CreateOnly: payload.CreateRoot, ExpectedCurrentSHA256: payload.ExpectedRootSHA256,
+		ReplaceUnreadable: payload.RecoverRoot}
 	if payload.OwnerTransferFromProfileUUID != "" {
+		// The transition root has already replaced an unreadable main copy.
+		options.ReplaceUnreadable = false
 		options.OperationID = uuid.NewSHA1(uuid.MustParse(intent.PublicationOperationID), []byte("owner-transfer-final-root")).String()
 		options.ExpectedCurrentSHA256 = payload.ExpectedFinalRootSHA256
 	}
@@ -1405,6 +1748,7 @@ func connectRequestSelectionDigest(req ConnectExistingVaultRequest) string {
 	req.Password = ""
 	req.IntentID = ""
 	req.IgnoredExpectedVaultUUID = ""
+	req.ReconnectRepositoryID = "" // Only helps the review find the saved vault; it selects nothing.
 	req.Options = reviewedConnectorOptions(func() integrations.Integration {
 		value, _ := integrations.Find(req.Connector)
 		return value
@@ -1909,10 +2253,12 @@ func requireStableConnectionPreviewRoot(root vaultprofile.Root) error {
 		return fmt.Errorf("a vault owner transition is in progress; retry the pending connection or wait for it to finish")
 	}
 	if root.PasswordChange != nil {
-		return fmt.Errorf("A vault-password change was in progress. Reconnect and enter the current vault password.")
+		return errVaultPasswordChangeInProgress
 	}
 	return nil
 }
+
+var errVaultPasswordChangeInProgress = errors.New("A vault-password change was in progress. Reconnect and enter the current vault password.")
 
 func previewExistingVault(ctx context.Context, input ExistingVaultStorage) (ExistingVaultPreview, models.Repository, error) {
 	providedOptions := make(map[string]string, len(input.Options))
@@ -1944,7 +2290,7 @@ func previewExistingVault(ctx context.Context, input ExistingVaultStorage) (Exis
 	// Address and volume facts are location hints only. Duplicate registration
 	// is decided after the protected root supplies its vault UUID.
 	reportVaultProgress(ctx, "Reading the vault's protected recovery metadata...")
-	readResult, readErr := readRecoveryProfileDetailed(ctx, temporary)
+	readResult, readErr := readRootForReview(ctx, temporary)
 	data := readResult.Data
 	var profile *vaultprofile.Profile
 	var root *vaultprofile.Root
@@ -1955,12 +2301,14 @@ func previewExistingVault(ctx context.Context, input ExistingVaultStorage) (Exis
 	mode := "profile"
 	engineID := ""
 	engineVersion := ""
-	if readErr == nil {
-		parsed, err := vaultprofile.ParseRoot(data, input.Connector)
+	// Where a confirmed recovery would take the root and this computer's own
+	// profile from (see ExistingVaultRecovery), and whether the vault holds an
+	// unreadable object this computer has nothing to rebuild from.
+	recoveryRoot, recoveryProfile, corrupt := "", "", false
+	ownUndecryptable := false
+	if readErr == nil && len(data) != 0 {
+		parsed, err := parseRootForReview(readResult, input.Connector)
 		if err != nil {
-			return ExistingVaultPreview{}, models.Repository{}, err
-		}
-		if err := requireStableConnectionPreviewRoot(parsed); err != nil {
 			return ExistingVaultPreview{}, models.Repository{}, err
 		}
 		if input.DiscoverIdentityOnly {
@@ -1975,19 +2323,13 @@ func previewExistingVault(ctx context.Context, input ExistingVaultStorage) (Exis
 			if saved.Engine != parsed.Repository.Engine || saved.NativeRepositoryID != parsed.Repository.NativeRepositoryID {
 				return ExistingVaultPreview{}, models.Repository{}, fmt.Errorf("the registered vault identity does not match the protected vault root")
 			}
-			if saved.Connector != input.Connector {
-				return ExistingVaultPreview{}, models.Repository{}, fmt.Errorf("updating an existing vault cannot change its storage type")
+			if err := selectSavedVaultForReview(&input, saved); err != nil {
+				return ExistingVaultPreview{}, models.Repository{}, err
 			}
-			if selected := strings.TrimSpace(input.ProfileUUID); selected != "" && selected != saved.ProfileUUID {
-				return ExistingVaultPreview{}, models.Repository{}, fmt.Errorf("updating an existing vault requires its exact saved profile")
-			}
-			copy := saved
-			existingRepository = &copy
-			input.ProfileUUID = saved.ProfileUUID
+			existingRepository = &saved
 		} else if !errors.Is(savedErr, sql.ErrNoRows) {
 			return ExistingVaultPreview{}, models.Repository{}, savedErr
 		}
-		root = &parsed
 		engineID = parsed.Repository.Engine
 		engineVersion = engines.TestedVersion(engineID)
 		temporary.ID = parsed.VaultUUID
@@ -1996,75 +2338,80 @@ func previewExistingVault(ctx context.Context, input ExistingVaultStorage) (Exis
 		// The discovery read exists only to learn this tuple. Reread through the
 		// ordinary Store boundary before using any root/profile facts so a future
 		// caller cannot accidentally turn discovery into known-vault admission.
-		readResult, err = readRecoveryProfileDetailed(ctx, temporary)
+		readResult, err = readRootForReview(ctx, temporary)
+		if err == nil && len(readResult.Data) == 0 {
+			err = errors.New(staleVaultReviewMessage)
+		}
 		if err != nil {
 			return ExistingVaultPreview{}, models.Repository{}, err
 		}
 		data = readResult.Data
-		parsed, err = vaultprofile.ParseRoot(data, input.Connector)
+		parsed, err = parseRootForReview(readResult, input.Connector)
 		if err != nil {
-			return ExistingVaultPreview{}, models.Repository{}, err
-		}
-		if err := requireStableConnectionPreviewRoot(parsed); err != nil {
 			return ExistingVaultPreview{}, models.Repository{}, err
 		}
 		root = &parsed
-		if parsed.ObjectLock != nil {
-			temporary.ObjectLock = *parsed.ObjectLock
+		if readResult.Degraded {
+			recoveryRoot = recoveryFromPrevious
 		}
-		if err := importRecoveryRootStorage(&input, &temporary, parsed); err != nil {
-			return ExistingVaultPreview{}, models.Repository{}, err
-		}
-		reportVaultProgress(ctx, "Checking available vault profiles...")
-		profileChoices, profile, selectedProfileData, err = scanRecoveryProfiles(ctx, temporary, strings.TrimSpace(input.ProfileUUID))
-		if err != nil {
-			if explained := explainExistingVaultCredentialStateFailure(err); explained != nil {
-				return ExistingVaultPreview{}, models.Repository{}, explained
-			}
-			return ExistingVaultPreview{}, models.Repository{}, err
-		}
-		ownerPresent := false
-		localClientUUID, _ = database.InstallationID(previewDB(ctx))
-		for index := range profileChoices {
-			profileChoices[index].VaultOwner = profileChoices[index].ProfileUUID == parsed.VaultOwner.ProfileUUID
-			profileChoices[index].LocalAttachment = profileChoices[index].Attachment.ClientUUID == localClientUUID
-			ownerPresent = ownerPresent || profileChoices[index].VaultOwner
-		}
-		if input.ReviewJoin {
-			localAttachment := false
-			for _, choice := range profileChoices {
-				localAttachment = localAttachment || choice.LocalAttachment
-			}
-			if !localAttachment {
-				profile, selectedProfileData = nil, nil
+		if readResult.Undecryptable && existingRepository != nil {
+			if err := refuseRecoveryWhenSavedPasswordOpens(ctx, temporary, *existingRepository, ""); err != nil {
+				return ExistingVaultPreview{}, models.Repository{}, err
 			}
 		}
-		if !ownerPresent {
-			return ExistingVaultPreview{}, models.Repository{}, fmt.Errorf("the vault owner profile is missing or ambiguous")
+		if readResult.Degraded && readResult.Undecryptable &&
+			(existingRepository == nil || existingRepository.Passphrase != temporary.Passphrase) {
+			// A password change rewrites the main copy last. One that stopped
+			// right before that looks exactly like this, and a repair would
+			// replace the root it still needs. The password the main copy may
+			// still be under is the one before the entered password. A computer
+			// without the vault, or with another password saved, can't try that
+			// one: its own saved password may be older still, so failing with it
+			// above proves nothing. Only a computer that saved the entered
+			// password itself may repair.
+			corrupt = true
 		}
-		if existingRepository != nil {
-			if readResult.Degraded || profile == nil {
-				return ExistingVaultPreview{}, models.Repository{}, fmt.Errorf("the selected copy does not contain the exact current vault attachment")
-			}
-			if profile.ProfileUUID != existingRepository.ProfileUUID ||
-				profile.Attachment.ClientUUID != existingRepository.ClientUUID ||
-				profile.Attachment.Generation != existingRepository.AttachmentGeneration {
-				return ExistingVaultPreview{}, models.Repository{}, &existingVaultAttachmentChangedError{vaultID: existingRepository.ID}
+	} else if readErr == nil || errors.Is(readErr, os.ErrNotExist) {
+		if readErr != nil {
+			if exists, existsErr := recoveryProfileExists(ctx, temporary); existsErr != nil {
+				if explained := explainExistingVaultCredentialStateFailure(existsErr); explained != nil {
+					return ExistingVaultPreview{}, models.Repository{}, explained
+				}
+				return ExistingVaultPreview{}, models.Repository{}, existsErr
+			} else if exists {
+				return ExistingVaultPreview{}, models.Repository{}, fmt.Errorf("vault recovery profile publication is incomplete; retry the pending connection")
 			}
 		}
-	} else if errors.Is(readErr, os.ErrNotExist) {
-		if exists, existsErr := recoveryProfileExists(ctx, temporary); existsErr != nil {
-			if explained := explainExistingVaultCredentialStateFailure(existsErr); explained != nil {
-				return ExistingVaultPreview{}, models.Repository{}, explained
+		// Without a root that opens, only the vault the user pressed Reconnect
+		// on says which saved vault this may be. The native checks below prove
+		// it; until then it only supplies the lock key.
+		if id := strings.TrimSpace(input.ReconnectRepositoryID); id != "" {
+			saved, savedErr := database.GetRepository(previewDB(ctx), id)
+			if savedErr == nil {
+				if err := selectSavedVaultForReview(&input, saved); err != nil {
+					return ExistingVaultPreview{}, models.Repository{}, err
+				}
+				if input.DiscoverIdentityOnly {
+					return ExistingVaultPreview{VaultUUID: saved.ID}, temporary, nil
+				}
+				if readResult.Undecryptable {
+					if err := refuseRecoveryWhenSavedPasswordOpens(ctx, temporary, saved, ""); err != nil {
+						return ExistingVaultPreview{}, models.Repository{}, err
+					}
+				}
+				existingRepository = &saved
+			} else if !errors.Is(savedErr, sql.ErrNoRows) {
+				return ExistingVaultPreview{}, models.Repository{}, savedErr
 			}
-			return ExistingVaultPreview{}, models.Repository{}, existsErr
-		} else if exists {
-			return ExistingVaultPreview{}, models.Repository{}, fmt.Errorf("vault recovery profile publication is incomplete; retry the pending connection")
 		}
-		mode = "fallback"
 		candidates, detectErr := detectExistingRepositorySignatures(ctx, temporary)
 		if detectErr != nil {
 			return ExistingVaultPreview{}, models.Repository{}, fmt.Errorf("inspect repository signatures: %w", detectErr)
+		}
+		if len(candidates) != 1 && readResult.Undecryptable {
+			// There is a root that this password doesn't open, and no engine to
+			// ask whether the password is right.
+			return ExistingVaultPreview{}, models.Repository{}, errWrongVaultPassword
 		}
 		if len(candidates) == 0 {
 			// Reaching this branch means neither protected recovery metadata nor an
@@ -2086,20 +2433,111 @@ func previewExistingVault(ctx context.Context, input ExistingVaultStorage) (Exis
 		if engineID == engines.KopiaID && engines.IsResticRcloneConnector(input.Connector) {
 			return ExistingVaultPreview{}, models.Repository{}, newKopiaRcloneProviderError(input.Connector)
 		}
+		switch {
+		case existingRepository != nil:
+			saved := *existingRepository
+			if engineID != saved.Engine {
+				return ExistingVaultPreview{}, models.Repository{}, errSavedVaultNativeIdentity
+			}
+			// The root the user is offered: what this computer has saved, with
+			// this computer as the vault owner, because nothing is left that
+			// names another one. Connect builds it again from the confirmed
+			// fields.
+			built, err := vaultprofile.BuildRoot(saved, saved.NativeRepositoryID, saved.ProfileUUID, 1, time.Time{}, time.Now().UTC())
+			if err != nil {
+				return ExistingVaultPreview{}, models.Repository{}, err
+			}
+			root, recoveryRoot = &built, recoveryFromSaved
+			engineVersion = engines.TestedVersion(engineID)
+			temporary.ID, temporary.NativeRepositoryID = saved.ID, saved.NativeRepositoryID
+		case readErr != nil:
+			mode = "fallback"
+		default:
+			corrupt = true
+		}
 	} else {
 		if explained := explainExistingVaultCredentialStateFailure(readErr); explained != nil {
 			return ExistingVaultPreview{}, models.Repository{}, explained
 		}
-		if vaultprofile.IsVaultPasswordDecryptionFailure(readErr) {
-			return ExistingVaultPreview{}, models.Repository{}, errors.New("Replicaro vault exists but the vault encryption password you entered could not open the vault. Please check to make sure the vault encryption password was typed correctly. If you forgot your vault encryption password, there is no way to recover it and you will need to create a new vault instead.")
-		}
-		// Everything else, such as a rejected WebDAV sign-in, an untrusted
-		// certificate, or an unreachable server, may have stopped before the file
-		// was read at all, so don't claim it exists or blame the vault encryption
-		// password.
+		// A password that doesn't open the root was handled above. Everything
+		// else, such as a rejected WebDAV sign-in, an untrusted certificate, or
+		// an unreachable server, may have stopped before the file was read at
+		// all, so don't claim it exists or blame the vault encryption password.
 		return ExistingVaultPreview{}, models.Repository{}, fmt.Errorf("vault.replicaro could not be read or validated. Check the location and the storage connection settings, such as the server address and port, the sign-in details for the storage account, and the certificate: %w", readErr)
 	}
 	temporary.Engine = engineID
+	if root != nil {
+		if root.ObjectLock != nil {
+			temporary.ObjectLock = *root.ObjectLock
+		}
+		if err := importRecoveryRootStorage(&input, &temporary, *root); err != nil {
+			return ExistingVaultPreview{}, models.Repository{}, err
+		}
+		reportVaultProgress(ctx, "Checking available vault profiles...")
+		profileChoices, profile, selectedProfileData, err = scanRecoveryProfiles(ctx, temporary, strings.TrimSpace(input.ProfileUUID))
+		if err != nil && !(existingRepository != nil && errors.Is(err, errSelectedProfileMissing)) {
+			if explained := explainExistingVaultCredentialStateFailure(err); explained != nil {
+				return ExistingVaultPreview{}, models.Repository{}, explained
+			}
+			return ExistingVaultPreview{}, models.Repository{}, err
+		}
+		localClientUUID, _ = database.InstallationID(previewDB(ctx))
+		ownerPresent, passwordChange, unreadable := false, false, 0
+		readable := make([]VaultProfileChoice, 0, len(profileChoices))
+		for _, choice := range profileChoices {
+			choice.VaultOwner = choice.ProfileUUID == root.VaultOwner.ProfileUUID
+			choice.LocalAttachment = choice.Attachment.ClientUUID == localClientUUID
+			ownerPresent = ownerPresent || choice.VaultOwner
+			passwordChange = passwordChange || choice.passwordChange
+			if profile != nil && choice.ProfileUUID == profile.ProfileUUID && choice.degraded {
+				recoveryProfile = recoveryFromPrevious
+			}
+			if existingRepository != nil && choice.ProfileUUID == existingRepository.ProfileUUID {
+				ownUndecryptable = choice.undecryptable
+			} else if choice.unreadable {
+				unreadable++
+			}
+			if !choice.unreadable {
+				readable = append(readable, choice)
+			}
+		}
+		profileChoices = readable
+		if input.ReviewJoin {
+			localAttachment := false
+			for _, choice := range profileChoices {
+				localAttachment = localAttachment || choice.LocalAttachment
+			}
+			if !localAttachment {
+				profile, selectedProfileData, recoveryProfile = nil, nil, ""
+			}
+		}
+		if existingRepository != nil {
+			// Other computers' unreadable profiles are left alone and don't stop
+			// this computer; each of them recovers its own.
+			if profile == nil {
+				recoveryProfile = recoveryFromSaved
+				if models.SoleProfileConnector(input.Connector) && len(profileChoices)+unreadable != 0 {
+					return ExistingVaultPreview{}, models.Repository{}, fmt.Errorf("this cloud vault must contain exactly one profile")
+				}
+			} else if profile.ProfileUUID != existingRepository.ProfileUUID ||
+				profile.Attachment.ClientUUID != existingRepository.ClientUUID ||
+				profile.Attachment.Generation != existingRepository.AttachmentGeneration {
+				return ExistingVaultPreview{}, models.Repository{}, &existingVaultAttachmentChangedError{vaultID: existingRepository.ID}
+			}
+			ownerPresent = ownerPresent || root.VaultOwner.ProfileUUID == existingRepository.ProfileUUID
+		} else {
+			// Not saved here, so an unreadable profile could be this computer's
+			// own from an earlier connection. Joining beside it could attach
+			// this computer twice.
+			corrupt = corrupt || unreadable != 0
+		}
+		if passwordChange && (corrupt || recoveryRoot != "" || recoveryProfile != "") {
+			return ExistingVaultPreview{}, models.Repository{}, errVaultPasswordChangeInProgress
+		}
+		if !ownerPresent && !corrupt {
+			return ExistingVaultPreview{}, models.Repository{}, fmt.Errorf("the vault owner profile is missing or ambiguous")
+		}
+	}
 	engineRepo, err := recoveryEngineRepositoryWithProvidedOptions(temporary, providedOptions)
 	if err != nil {
 		return ExistingVaultPreview{}, models.Repository{}, err
@@ -2125,6 +2563,14 @@ func previewExistingVault(ctx context.Context, input ExistingVaultStorage) (Exis
 		validationOutput, err = engines.ValidateRepository(ctx, engine, engineRepo)
 	}
 	if err != nil {
+		// When the root's main copy didn't open with this password, an engine
+		// that rejects the password too settles it: the password is wrong. A
+		// previous copy that still opens with an old password changes nothing
+		// about that, and repairing from it would undo the password change.
+		rootRefusedPassword := readResult.Undecryptable || root == nil && corrupt || recoveryRoot == recoveryFromSaved
+		if rootRefusedPassword && nativeRejectedVaultPassword(engineID, err) {
+			return ExistingVaultPreview{}, models.Repository{}, errWrongVaultPassword
+		}
 		return ExistingVaultPreview{}, models.Repository{}, fmt.Errorf(detectedVaultRejectedPasswordFormat, engineID)
 	}
 	if engineVersion == "" {
@@ -2139,12 +2585,22 @@ func previewExistingVault(ctx context.Context, input ExistingVaultStorage) (Exis
 	if err != nil {
 		return ExistingVaultPreview{}, models.Repository{}, fmt.Errorf("identify native repository: %w", err)
 	}
-	if root != nil && nativeIdentity != root.Repository.NativeRepositoryID {
+	if root != nil && recoveryRoot != recoveryFromSaved && nativeIdentity != root.Repository.NativeRepositoryID {
 		return ExistingVaultPreview{}, models.Repository{}, fmt.Errorf("the native repository identity does not match the protected vault root")
 	}
 	if existingRepository != nil && (engineID != existingRepository.Engine ||
 		nativeIdentity != existingRepository.NativeRepositoryID) {
-		return ExistingVaultPreview{}, models.Repository{}, fmt.Errorf("the selected repository does not match the registered vault's native identity")
+		return ExistingVaultPreview{}, models.Repository{}, errSavedVaultNativeIdentity
+	}
+	if ownUndecryptable && existingRepository != nil {
+		// Only now, because an entered password that the engine rejects is
+		// simply wrong and has its own answer above.
+		if err := refuseRecoveryWhenSavedPasswordOpens(ctx, temporary, *existingRepository, existingRepository.ProfileUUID); err != nil {
+			return ExistingVaultPreview{}, models.Repository{}, err
+		}
+	}
+	if corrupt {
+		return ExistingVaultPreview{}, models.Repository{}, errRecoveryProfileCorrupt
 	}
 	if input.DiscoverIdentityOnly {
 		return ExistingVaultPreview{VaultUUID: deterministicImportVaultUUID(engineID, nativeIdentity)}, temporary, nil
@@ -2162,39 +2618,55 @@ func previewExistingVault(ctx context.Context, input ExistingVaultStorage) (Exis
 	storageIdentity := temporary.CanonicalIdentity
 	snapshots := []models.Snapshot{}
 	if mode == "fallback" {
+		// Profiles without a root are a damaged "replicaro" folder, not a vault
+		// that never had one; importing would leave those computers detached.
+		present, presentErr := recoveryProfilesPresent(ctx, temporary)
+		if presentErr != nil {
+			return ExistingVaultPreview{}, models.Repository{}, presentErr
+		}
+		if present {
+			return ExistingVaultPreview{}, models.Repository{}, errRecoveryProfileCorrupt
+		}
 		snapshots, _, err = engine.ListSnapshots(ctx, engineRepo)
 		if err != nil {
 			return ExistingVaultPreview{}, models.Repository{}, fmt.Errorf("list existing snapshots: %w", err)
 		}
+		// The imported vault's creation date. It is taken after the listing, so
+		// that every listed backup is older, also one that has just finished.
+		temporary.CreatedAt = time.Now().UTC()
 	}
 	rootSHA256 := ""
 	if len(data) != 0 {
 		rootSHA256 = recoverySHA256(data)
 	}
 	return finishExistingVaultPreview(ctx, input, temporary, engineVersion, nativeIdentity, storageIdentity,
-		mode, rootSHA256, root, readResult, profile, selectedProfileData, profileChoices, existingRepository, snapshots, nil)
+		mode, rootSHA256, root, readResult, profile, selectedProfileData, profileChoices, existingRepository, snapshots,
+		newExistingVaultRecovery(recoveryRoot, recoveryProfile), nil)
+}
+
+var errSavedVaultNativeIdentity = errors.New("the selected repository does not match the registered vault's native identity")
+
+// selectSavedVaultForReview binds a review to the one saved vault it belongs to.
+func selectSavedVaultForReview(input *ExistingVaultStorage, saved models.Repository) error {
+	if saved.Connector != input.Connector {
+		return fmt.Errorf("updating an existing vault cannot change its storage type")
+	}
+	if selected := strings.TrimSpace(input.ProfileUUID); selected != "" && selected != saved.ProfileUUID {
+		return fmt.Errorf("updating an existing vault requires its exact saved profile")
+	}
+	input.ProfileUUID = saved.ProfileUUID
+	return nil
 }
 
 func finishExistingVaultPreview(ctx context.Context, input ExistingVaultStorage, temporary models.Repository,
 	engineVersion, nativeIdentity, storageIdentity, mode, rootSHA256 string,
 	root *vaultprofile.Root, readResult vaultprofile.ReadResult, profile *vaultprofile.Profile,
 	selectedProfileData []byte, profileChoices []VaultProfileChoice, existingRepository *models.Repository,
-	snapshots []models.Snapshot, baseline *ExistingVaultReviewBaseline,
+	snapshots []models.Snapshot, recovery *ExistingVaultRecovery, baseline *ExistingVaultReviewBaseline,
 ) (ExistingVaultPreview, models.Repository, error) {
 	engineID := temporary.Engine
 	var err error
-	knownProfileJobs := map[string]bool{}
-	if profile != nil {
-		for _, job := range profile.Jobs {
-			knownProfileJobs[job.JobUUID] = true
-		}
-	}
-	snapshots = recoveryVisibleSnapshots(mode, func() string {
-		if profile == nil {
-			return ""
-		}
-		return profile.ProfileUUID
-	}(), knownProfileJobs, snapshots)
+	snapshots = recoveryVisibleSnapshots(temporary, snapshots)
 	importedSources := []string{}
 	if mode == "fallback" {
 		importedSources, err = unmanagedImportSources(snapshots)
@@ -2228,15 +2700,6 @@ func finishExistingVaultPreview(ctx context.Context, input ExistingVaultStorage,
 		reviewedLocalJobsByID[local.ID] = reviewed
 		return reviewed, true, nil
 	}
-	for _, snapshot := range snapshots {
-		if snapshot.OwnershipMarker.Status != models.SnapshotOwnershipValid ||
-			strings.TrimSpace(snapshot.OwnershipMarker.JobID) == "" {
-			continue
-		}
-		if _, _, reviewErr := reviewLocalJob(snapshot.OwnershipMarker.JobID); reviewErr != nil {
-			return ExistingVaultPreview{}, models.Repository{}, reviewErr
-		}
-	}
 	if profile != nil {
 		for _, saved := range profile.Jobs {
 			reviewed, found, reviewErr := reviewLocalJob(saved.JobUUID)
@@ -2257,7 +2720,7 @@ func finishExistingVaultPreview(ctx context.Context, input ExistingVaultStorage,
 				reviewed.Schedule != saved.Schedule ||
 				!models.RetentionPolicyEqual(reviewed, savedRetention) || reviewed.Excludes != saved.Exclusions || reviewed.Tag != saved.Tag ||
 				reviewed.SkipNoBackupFolders != saved.SkipNoBackupFolders || reviewed.SkipCacheDirFolders != saved.SkipCacheDirFolders ||
-				reviewed.SkipMarkerFileName != saved.SkipMarkerFileName ||
+				reviewed.SkipMarkerFileName != saved.SkipMarkerFileName || reviewed.SkipCloudOnlyFiles != saved.SkipCloudOnlyFiles ||
 				reviewed.BeforeScriptPath != saved.BeforeScriptPath ||
 				reviewed.BeforeScriptMustSucceed != saved.BeforeScriptMustSucceed ||
 				reviewed.AfterScriptPath != saved.AfterScriptPath ||
@@ -2314,6 +2777,9 @@ func finishExistingVaultPreview(ctx context.Context, input ExistingVaultStorage,
 		choicesSHA256 = recoverySHA256(choicesJSON)
 	}
 	protectedReview = append(protectedReview, choicesSHA256...)
+	if recovery != nil {
+		protectedReview = append(protectedReview, "recovery:"+recovery.root+":"+recovery.profile+";"...)
+	}
 	if existingRepository != nil {
 		existingReview := existingVaultUpdateReview(*existingRepository)
 		existingReview.CandidateLocation = temporary.Location
@@ -2341,7 +2807,7 @@ func finishExistingVaultPreview(ctx context.Context, input ExistingVaultStorage,
 		StorageClass:  storageClass,
 		EngineVersion: engineVersion, Profile: profile, Profiles: profileChoices, Snapshots: snapshots, ImportedSources: importedSources,
 		LocalJobSourceKeys: localJobSourceKeys,
-		NativeFingerprint:  nativeIdentity, ProfileDegraded: readResult.Degraded,
+		NativeFingerprint:  nativeIdentity, ProfileDegraded: readResult.Degraded, Recovery: recovery,
 		ObjectLock:                    temporary.ObjectLock,
 		ObjectLockEnrollmentAvailable: mode == "fallback" && models.ObjectLockEligible(engineID, input.Connector),
 		ReviewedLocalJobs:             reviewedLocalJobsByID}
@@ -2479,6 +2945,10 @@ func refineExistingVaultProfile(ctx context.Context, input ExistingVaultStorage,
 	}
 	var profile *vaultprofile.Profile
 	var data []byte
+	recoveryRoot, recoveryProfile := "", ""
+	if baseline.Degraded {
+		recoveryRoot = recoveryFromPrevious
+	}
 	if input.ProfileUUID != "" {
 		var expected string
 		for _, choice := range baseline.Profiles {
@@ -2494,6 +2964,9 @@ func refineExistingVaultProfile(ctx context.Context, input ExistingVaultStorage,
 		}
 		temporary.ProfileUUID = input.ProfileUUID
 		read, err := readRecoveryProfile(ctx, temporary)
+		if vaultprofile.IsVaultPasswordDecryptionFailure(err) {
+			read, err = readRecoveryObjectForReview(ctx, temporary, input.ProfileUUID)
+		}
 		if err != nil {
 			return ExistingVaultPreview{}, err
 		}
@@ -2508,10 +2981,14 @@ func refineExistingVaultProfile(ctx context.Context, input ExistingVaultStorage,
 			return ExistingVaultPreview{}, fmt.Errorf("the selected profile changed; check the vault again")
 		}
 		profile, data = &parsed, read.Data
+		if read.Degraded {
+			recoveryProfile = recoveryFromPrevious
+		}
 	}
 	preview, _, err := finishExistingVaultPreview(ctx, input, temporary, baseline.EngineVersion,
 		root.Repository.NativeRepositoryID, baseline.StorageIdentity, "profile", baseline.RootSHA256,
-		&root, vaultprofile.ReadResult{Degraded: baseline.Degraded}, profile, data, nil, existing, nil, &baseline)
+		&root, vaultprofile.ReadResult{Degraded: baseline.Degraded}, profile, data, nil, existing, nil,
+		newExistingVaultRecovery(recoveryRoot, recoveryProfile), &baseline)
 	return preview, err
 }
 
@@ -2650,6 +3127,8 @@ func handleExistingVaultReview(db *sql.DB, auth *rcloneAuthStore, refine bool) h
 		writeJSON(w, publicExistingVaultPreview(lockedPreview))
 	}
 }
+
+const staleVaultReviewMessage = "the reviewed vault profile or visible source set changed; check the vault again"
 
 func writeStaleVaultReview(w http.ResponseWriter, message string) {
 	markSupportResponseError(w, errors.New(message), false)
@@ -2822,6 +3301,9 @@ func handleExistingVaultConnect(db *sql.DB, auth *rcloneAuthStore) http.HandlerF
 		lockHeld = true
 		lockedPreview, lockedRepo, lockedReviewErr := reviewExistingVaultForConnection(ctx, reviewStorage)
 		if lockedReviewErr != nil {
+			if writeRecoveryProfileCorrupt(w, lockedReviewErr) {
+				return
+			}
 			// Final review can rebind storage after the earlier admission succeeded.
 			// Preserve its observation fact before returning the existing error.
 			markSupportStorageObservation(w, "vault_connect_destination", lockedReviewErr)
@@ -2837,7 +3319,8 @@ func handleExistingVaultConnect(db *sql.DB, auth *rcloneAuthStore) http.HandlerF
 			return
 		}
 		preview, repo := lockedPreview, lockedRepo
-		if req.Mode != preview.Mode || req.Digest == "" || req.Digest != preview.Digest {
+		recovery := recoveryOf(preview.Recovery)
+		if req.Mode != preview.Mode || req.Digest == "" || req.Digest != preview.Digest || req.RecoveryAction != recovery.Action {
 			clientUUID, clientErr := database.InstallationID(db)
 			if clientErr != nil {
 				writeError(w, http.StatusInternalServerError, clientErr)
@@ -2847,7 +3330,7 @@ func handleExistingVaultConnect(db *sql.DB, auth *rcloneAuthStore) http.HandlerF
 				writeError(w, http.StatusConflict, fmt.Errorf("%s", existingVaultProfileCapacityMessage))
 				return
 			}
-			writeStaleVaultReview(w, "the reviewed vault profile or visible source set changed; check the vault again")
+			writeStaleVaultReview(w, staleVaultReviewMessage)
 			return
 		}
 		updatingExisting := preview.ExistingRepository != nil
@@ -2908,8 +3391,9 @@ func handleExistingVaultConnect(db *sql.DB, auth *rcloneAuthStore) http.HandlerF
 			repo.NativeRepositoryID = preview.Root.Repository.NativeRepositoryID
 		}
 		if preview.Mode == "fallback" {
+			// repo.CreatedAt stays the date the locked review gave the import; see
+			// recoveryVisibleSnapshots.
 			repo.ID = deterministicImportVaultUUID(repo.Engine, preview.NativeFingerprint)
-			repo.CreatedAt = time.Now().UTC()
 			repo.NativeRepositoryID = preview.NativeFingerprint
 			// A missing root sidecar does not prove that the profile namespace is
 			// empty. Refuse first managed publication when any profile sidecar is
@@ -3008,6 +3492,21 @@ func handleExistingVaultConnect(db *sql.DB, auth *rcloneAuthStore) http.HandlerF
 				return
 			}
 			transition = connectionProfileTransition{Profile: preview.Profile}
+			if recovery.profile == recoveryFromSaved {
+				built, buildErr := savedVaultRecoveryProfile(db, repo, time.Now().UTC())
+				if buildErr != nil {
+					writeError(w, http.StatusInternalServerError, buildErr)
+					return
+				}
+				transition = connectionProfileTransition{Profile: &built, Publish: true}
+			} else if recovery.profile == recoveryFromPrevious {
+				repaired, repairErr := repairedRecoveryProfile(*preview.Profile, time.Now().UTC())
+				if repairErr != nil {
+					writeError(w, http.StatusInternalServerError, repairErr)
+					return
+				}
+				transition = connectionProfileTransition{Profile: &repaired, Publish: true, ExpectedSHA256: preview.ProfileSHA256}
+			}
 		} else {
 			var transitionErr error
 			transition, transitionErr = prepareConnectionProfile(preview, repo, req, clientUUID, time.Now().UTC())
@@ -3055,8 +3554,8 @@ func handleExistingVaultConnect(db *sql.DB, auth *rcloneAuthStore) http.HandlerF
 					RetentionMonthly: saved.RetentionMonthly, RetentionYearly: saved.RetentionYearly,
 					Excludes: saved.Exclusions, Tag: saved.Tag,
 					SkipNoBackupFolders: saved.SkipNoBackupFolders, SkipCacheDirFolders: saved.SkipCacheDirFolders,
-					SkipMarkerFileName: saved.SkipMarkerFileName,
-					BeforeScriptPath:   saved.BeforeScriptPath, BeforeScriptMustSucceed: saved.BeforeScriptMustSucceed,
+					SkipMarkerFileName: saved.SkipMarkerFileName, SkipCloudOnlyFiles: saved.SkipCloudOnlyFiles,
+					BeforeScriptPath: saved.BeforeScriptPath, BeforeScriptMustSucceed: saved.BeforeScriptMustSucceed,
 					AfterScriptPath: saved.AfterScriptPath, AfterScriptMustSucceed: saved.AfterScriptMustSucceed,
 					EngineSettings: saved.EngineSettings, Enabled: false,
 					PortableTargetIDs: append([]string(nil), saved.TargetVaultUUIDs...),
@@ -3171,6 +3670,17 @@ func handleExistingVaultConnect(db *sql.DB, auth *rcloneAuthStore) http.HandlerF
 			repo.IsVaultOwner = true
 		} else {
 			rootToPersist = *preview.Root
+			if recovery.root == recoveryFromSaved {
+				// Built again from the confirmed fields. The review's root only
+				// had the saved ones.
+				built, buildErr := vaultprofile.BuildRoot(repo, repo.NativeRepositoryID, repo.ProfileUUID, 1,
+					time.Time{}, time.Now().UTC())
+				if buildErr != nil {
+					writeError(w, http.StatusBadRequest, buildErr)
+					return
+				}
+				rootToPersist = built
+			}
 			if ownerAction == "takeover" && rootToPersist.VaultOwner.ProfileUUID != repo.ProfileUUID {
 				rootToPersist.OwnerTransfer = nil
 				rootToPersist.VaultOwner.ProfileUUID = repo.ProfileUUID
@@ -3187,7 +3697,24 @@ func handleExistingVaultConnect(db *sql.DB, auth *rcloneAuthStore) http.HandlerF
 				writeError(w, http.StatusForbidden, fmt.Errorf("only the vault owner can change integrity-check or maintenance schedules"))
 				return
 			}
-			if publishRoot {
+			if recovery.root == recoveryFromPrevious {
+				// Rewriting the root from its previous copy is all a repair
+				// does to it; the owner and the care settings stay what that
+				// copy says, also when this computer isn't the owner.
+				publishRoot = true
+				if updatingExisting && repo.IsVaultOwner {
+					// The owner's own settings are the newer ones: the lost main
+					// copy had them, its previous copy may not. The schedules
+					// were handled above.
+					rootToPersist.ObjectLock = nil
+					if settings := repo.ObjectLock; settings.Enrolled {
+						rootToPersist.ObjectLock = &settings
+					}
+				}
+			}
+			if recovery.root == recoveryFromSaved {
+				publishRoot = true
+			} else if publishRoot {
 				rootToPersist.Revision++
 				if ownerAction == "takeover" && preview.Root.VaultOwner.ProfileUUID != repo.ProfileUUID {
 					// The reviewed transition root consumes the next revision; the
@@ -3254,7 +3781,9 @@ func handleExistingVaultConnect(db *sql.DB, auth *rcloneAuthStore) http.HandlerF
 			CreateRoot:             createRoot,
 			TakeoverFromClientUUID: transition.TakeoverFromClient,
 			NativeOwnerClientUUID:  nativeOwnerClientUUID,
-			UpdateExistingVault:    updatingExisting}
+			UpdateExistingVault:    updatingExisting,
+			RecoverProfile:         recovery.profile != "" && transition.Publish && !transition.CreateOnly,
+			RecoverRoot:            recovery.root != ""}
 		if updatingExisting {
 			payload.ExistingRepository = connectionIntentExistingRepository{
 				ID: preview.ExistingRepository.ID, ProfileUUID: preview.ExistingRepository.ProfileUUID,
@@ -3486,6 +4015,15 @@ func resumeRepositoryConnection(
 			return
 		}
 	}
+	if payload.RecoverRoot && intent.State != "attachment_pending" {
+		// Look before anything else is published or changed.
+		if rootErr := verifyRecoverableConnectionRoot(r.Context(), repo, payload); rootErr != nil {
+			if !stopStaleRecovery(w, db, intent.ID, rootErr) {
+				writeError(w, http.StatusConflict, rootErr)
+			}
+			return
+		}
+	}
 	if rootErr := verifyPendingConnectionRoot(r.Context(), repo, payload, intent.State == "attachment_pending"); rootErr != nil {
 		writeError(w, http.StatusConflict, rootErr)
 		return
@@ -3500,6 +4038,9 @@ func resumeRepositoryConnection(
 			return
 		}
 		if profileSetErr := validatePendingConnectionProfileAttachments(profileChoices, repo, payload); profileSetErr != nil {
+			if writeRecoveryProfileCorrupt(w, profileSetErr) {
+				return
+			}
 			writeError(w, http.StatusConflict, profileSetErr)
 			return
 		}
@@ -3513,24 +4054,25 @@ func resumeRepositoryConnection(
 		}
 	}
 	if intent.Mode == "fallback" {
-		// Use the same fallback classifier as preview so valid foreign profiles
-		// cannot influence reviewed source roots, synthesized jobs, or cache state.
-		snapshots = recoveryVisibleSnapshots("fallback", "", nil, snapshots)
-		freshSources, sourceErr := unmanagedImportSources(snapshots)
+		// Same classification as in the review: repo carries the date the review
+		// gave the import, not the date of this retry.
+		snapshots = recoveryVisibleSnapshots(repo, snapshots)
+		matches, sourceErr := importSourcesMatchReview(snapshots, payload.ReviewedSourceRoots)
+		if sourceErr == nil && !matches {
+			// Earlier versions left the backups of former Replicaro profiles out
+			// of an import. A connection that one of them started can no longer
+			// be cancelled once it has published, so its review has to keep
+			// counting; the sources only such backups have just get no jobs.
+			withoutFormer := slices.DeleteFunc(snapshots, func(snapshot models.Snapshot) bool {
+				return snapshot.OwnershipMarker.Status == models.SnapshotOwnershipValid
+			})
+			matches, sourceErr = importSourcesMatchReview(withoutFormer, payload.ReviewedSourceRoots)
+		}
 		if sourceErr != nil {
 			writeError(w, http.StatusConflict, sourceErr)
 			return
 		}
-		freshRoots := make([]string, 0, len(freshSources))
-		for _, source := range freshSources {
-			freshRoots = append(freshRoots, recoverySourceKey(source))
-		}
-		sort.Strings(freshRoots)
-		// A vault reviewed with no sources saves its roots as JSON null, which
-		// decodes to nil, while freshRoots is empty but not nil. slices.Equal
-		// treats the two as equal; reflect.DeepEqual doesn't, and would refuse
-		// every retry of such a connection.
-		if !slices.Equal(freshRoots, payload.ReviewedSourceRoots) {
+		if !matches {
 			writeError(w, http.StatusConflict, fmt.Errorf("the native source set changed after review; check the vault again"))
 			return
 		}
@@ -3606,6 +4148,9 @@ func finishConnection(w http.ResponseWriter, r *http.Request, db *sql.DB, auth *
 	// Local compatibility has been fully checked before publication. A retry
 	// finds the same saved intent and carries on from where it stopped.
 	if profileErr := ensureConnectionProfilePublished(r.Context(), db, repo, &intent, &payload); profileErr != nil {
+		if stopStaleRecovery(w, db, intent.ID, profileErr) {
+			return
+		}
 		_ = database.MarkRepositoryConnectionIntent(db, intent.ID, "publication_started", "Recovery profile publication is pending; "+retryAdvice)
 		writeError(w, http.StatusBadGateway, profileErr)
 		return
@@ -3621,11 +4166,35 @@ func finishConnection(w http.ResponseWriter, r *http.Request, db *sql.DB, auth *
 		r.Context(), repo, intent, payload,
 	)
 	if ownerTransitionErr != nil {
+		if stopStaleRecovery(w, db, intent.ID, ownerTransitionErr) {
+			return
+		}
 		_ = database.MarkRepositoryConnectionIntent(db, intent.ID, "publication_started", "Vault owner transition is pending; "+retryAdvice)
 		writeError(w, http.StatusConflict, ownerTransitionErr)
 		return
 	}
 	var kopiaUpdateIntent database.KopiaFilesystemReconnectIntent
+	ownerRepo := nativeRepo
+	alignKopiaOwner := func() bool {
+		mutationContext := connectionMaintenanceMutationContext(
+			r.Context(), db, repo, intent, payload, ownerTransferComplete,
+		)
+		_, ownerErr := ensureConnectionKopiaMaintenanceOwner(mutationContext, engine, ownerRepo)
+		if ownerErr == nil {
+			return true
+		}
+		if !stopStaleRecovery(w, db, intent.ID, ownerErr) {
+			writeError(w, http.StatusConflict, fmt.Errorf("align Kopia maintenance owner: %w", ownerErr))
+		}
+		return false
+	}
+	// A root built anew makes this computer the vault owner. Kopia's maintenance
+	// moves here only after that root is in the vault: until then the original
+	// root can open again and the connection is dropped, and the owner it names
+	// would be left without Kopia's maintenance. Don't move this step up to the
+	// other cases.
+	kopiaOwnerFollowsRoot := repo.Engine == engines.KopiaID &&
+		payload.RecoverRoot && payload.ExpectedRootSHA256 == ""
 	if repo.Engine == engines.KopiaID {
 		if intent.State == "prepared" {
 			if stateErr := database.MarkRepositoryConnectionIntent(db, intent.ID, "publication_started", "Kopia client configuration is being activated; retry this connection."); stateErr != nil {
@@ -3653,9 +4222,13 @@ func finishConnection(w http.ResponseWriter, r *http.Request, db *sql.DB, auth *
 			writeError(w, http.StatusConflict, fmt.Errorf("establish Kopia client identity: %w", identityErr))
 			return
 		}
-		ownerRepo := nativeRepo
 		ownerRepo.ClientUUID = payload.NativeOwnerClientUUID
-		if ownerRepo.ClientUUID == "" {
+		// Another computer owns the vault and its profile can't be opened, so
+		// there is nothing to compare Kopia's maintenance owner with. That must
+		// not keep this computer from its own profile; only the owner's computer
+		// can fix the owner's profile. Nothing is changed in Kopia here.
+		ownerUnreadable := ownerRepo.ClientUUID == "" && payload.UpdateExistingVault && !repo.IsVaultOwner
+		if ownerRepo.ClientUUID == "" && !ownerUnreadable {
 			writeError(w, http.StatusConflict, fmt.Errorf("the Kopia maintenance owner profile is unavailable"))
 			return
 		}
@@ -3673,16 +4246,14 @@ func finishConnection(w http.ResponseWriter, r *http.Request, db *sql.DB, auth *
 		alignNativeOwner := intent.Mode == "fallback" || payload.OwnerTransferFromProfileUUID != "" ||
 			(payload.TakeoverFromClientUUID != "" && repo.IsVaultOwner)
 		if alignNativeOwner && !objectLockEnrolled {
-			mutationContext := connectionMaintenanceMutationContext(
-				r.Context(), db, repo, intent, payload, ownerTransferComplete,
-			)
-			if _, ownerErr := ensureConnectionKopiaMaintenanceOwner(mutationContext, engine, ownerRepo); ownerErr != nil {
-				writeError(w, http.StatusConflict, fmt.Errorf("align Kopia maintenance owner: %w", ownerErr))
+			if !alignKopiaOwner() {
 				return
 			}
-		} else if ownerErr := engines.VerifyKopiaMaintenanceOwner(r.Context(), engine, ownerRepo); ownerErr != nil {
-			writeError(w, http.StatusConflict, fmt.Errorf("verify Kopia maintenance owner: %w", ownerErr))
-			return
+		} else if !ownerUnreadable && !kopiaOwnerFollowsRoot {
+			if ownerErr := engines.VerifyKopiaMaintenanceOwner(r.Context(), engine, ownerRepo); ownerErr != nil {
+				writeError(w, http.StatusConflict, fmt.Errorf("verify Kopia maintenance owner: %w", ownerErr))
+				return
+			}
 		}
 	}
 	// A retry whose intent already reached attachment_pending published its
@@ -3699,10 +4270,18 @@ func finishConnection(w http.ResponseWriter, r *http.Request, db *sql.DB, auth *
 			intent.State = "publication_started"
 		}
 		if err := publishRecoveryRoot(r.Context(), repo, payload.Root, connectionFinalRootPublishOptions(intent, payload)); err != nil {
+			if stopStaleRecovery(w, db, intent.ID, err) {
+				return
+			}
 			_ = database.MarkRepositoryConnectionIntent(db, intent.ID, "publication_started", "Vault root publication is pending; "+retryAdvice)
 			writeError(w, http.StatusBadGateway, fmt.Errorf("could not publish the mandatory vault root: %w", err))
 			return
 		}
+	}
+	// Outside the block above, so that a retry which finds the root published
+	// still gets here.
+	if kopiaOwnerFollowsRoot && !alignKopiaOwner() {
+		return
 	}
 	if attachment.resumed {
 		// A retry checks the published profile once more here, before the

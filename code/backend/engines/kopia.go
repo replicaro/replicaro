@@ -1012,10 +1012,7 @@ func (e *kopiaEngine) Restore(ctx context.Context, repo models.Repository, id st
 	destination := options.Destination
 	if options.FileRootVersion {
 		// A single-file snapshot is restored whole, by its manifest ID, but to
-		// <destination>/<name> like a selected file, so it gets the same
-		// naming and the same "destination folder must exist" rule. The name
-		// is the one the fresh root entry carries, which for a source alias
-		// can differ from the last element of the recorded path.
+		// <destination>/<name> like a selected file.
 		if selection != "" {
 			return "", kopiaPreparationFailure(fmt.Errorf("kopia file version restore cannot also select a path"))
 		}
@@ -1023,20 +1020,9 @@ func (e *kopiaEngine) Restore(ctx context.Context, repo models.Repository, id st
 		if entryErr != nil {
 			return "", kopiaPreparationFailure(&command.OutputProcessingFailure{Err: entryErr})
 		}
-		if RestoreDestinationMissing(options.Destination) {
-			return "", kopiaPreparationFailure(ErrKopiaSelectedFileDestinationMissing)
-		}
-		basename := kopiaDestinationBasename(entry.Name, runtime.GOOS)
-		if options.KopiaFileNames != nil {
-			basename = options.KopiaFileNames.assign(basename)
-		}
-		var destinationErr error
-		destination, destinationErr = kopiaSelectedFileDestination(options.Destination, basename)
-		if destinationErr != nil {
-			return "", kopiaPreparationFailure(destinationErr)
-		}
-		if basename != entry.Name && options.ReportDestination != nil {
-			options.ReportDestination(fmt.Sprintf("Replicaro destination naming: selected file %q will use %q. Native overwrite policy remains %q.", entry.Name, destination, options.ConflictMode))
+		destination, err = kopiaFileDestination(options, entry.Name)
+		if err != nil {
+			return "", kopiaPreparationFailure(err)
 		}
 	} else if selection != "" {
 		// Pass the archived spelling unchanged. Source separator interpretation
@@ -1089,33 +1075,21 @@ func (e *kopiaEngine) Restore(ctx context.Context, repo models.Repository, id st
 
 		switch entryType {
 		case kopiaSelectedRegularFile:
-			// The request handler refuses this from the cached entry types;
-			// this is the native check for when the cache couldn't tell.
-			if RestoreDestinationMissing(options.Destination) {
-				return sessionOutput + metadata, kopiaPreparationFailure(ErrKopiaSelectedFileDestinationMissing)
-			}
-			basename := kopiaDestinationBasename(pathpkg.Base(selection), runtime.GOOS)
-			if options.KopiaFileNames != nil {
-				basename = options.KopiaFileNames.assign(basename)
-			}
-			destination, metadataErr = kopiaSelectedFileDestination(options.Destination, basename)
-			if metadataErr == nil && basename != pathpkg.Base(selection) && options.ReportDestination != nil {
-				options.ReportDestination(fmt.Sprintf("Replicaro destination naming: selected file %q will use %q. Native overwrite policy remains %q.", selection, destination, options.ConflictMode))
-			}
+			destination, metadataErr = kopiaFileDestination(options, selection)
 			if metadataErr != nil {
 				return sessionOutput + metadata, kopiaPreparationFailure(metadataErr)
 			}
 		case kopiaSelectedDirectory:
-			// The request handler already refuses a multi-item request with a
-			// folder, using the cached entry types. This is the native check
-			// for when the cache could not place an item or disagreed with
-			// Kopia: Kopia would restore the folder's contents straight into
-			// the shared destination (see ErrKopiaSelectionIncludesFolder).
-			// The items run one after another, so this item only knows the
-			// request's size, not the other items' types; earlier regular
-			// files may already be restored, but no folder ever merges.
-			if options.KopiaFileNames.selections() > 1 {
-				return sessionOutput + metadata, kopiaPreparationFailure(ErrKopiaSelectionIncludesFolder)
+			// Kopia restores the folder's contents into the path it is given and
+			// creates that path. A folder that is one of several items in the
+			// same destination has a subfolder name here, so it can't merge with
+			// the others (see RestoreNames).
+			if options.DestinationName != "" {
+				destination, metadataErr = restoreDestinationChild(options.Destination, options.DestinationName)
+				if metadataErr != nil {
+					return sessionOutput + metadata, kopiaPreparationFailure(metadataErr)
+				}
+				reportChangedFolderName(options, selection, destination)
 			}
 		default:
 			return sessionOutput + metadata, kopiaPreparationFailure(fmt.Errorf("kopia selected path %q has unsupported native object type %q", selection, entryType))
@@ -1271,21 +1245,20 @@ func parseKopiaLongRecord(line string) (mode, object, name string, err error) {
 	return fields[0], fields[5], name, nil
 }
 
-func kopiaSelectedFileDestination(directory, basename string) (string, error) {
-	if basename == "" || basename == "." || basename == ".." || filepath.Base(basename) != basename || filepath.IsAbs(basename) {
-		return "", fmt.Errorf("kopia selected file has an unsafe destination basename")
+// kopiaFileDestination is the full path a file is restored to: the name given
+// to it by RestoreNames, or its own name made valid for this computer.
+func kopiaFileDestination(options RestoreOptions, archived string) (string, error) {
+	name := options.DestinationName
+	if name == "" {
+		name = kopiaDestinationBasename(pathpkg.Base(archived), runtime.GOOS)
 	}
-	base, err := filepath.Abs(directory)
-	if err != nil {
-		return "", fmt.Errorf("resolve kopia restore destination: %w", err)
+	destination, err := restoreDestinationChild(options.Destination, name)
+	if err == nil && name != pathpkg.Base(archived) && options.ReportDestination != nil {
+		options.ReportDestination(name, fmt.Sprintf("Replicaro destination naming: selected file %q will use %q. Native overwrite policy remains %q.", archived, destination, options.ConflictMode))
 	}
-	target := filepath.Join(base, basename)
-	relative, err := filepath.Rel(base, target)
-	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) || filepath.IsAbs(relative) {
-		return "", fmt.Errorf("kopia selected file destination escapes the chosen directory")
-	}
-	return filepath.Join(directory, basename), nil
+	return destination, err
 }
+
 func (e *kopiaEngine) DeleteSnapshot(ctx context.Context, repo models.Repository, id string) (output string, err error) {
 	return e.DeleteSnapshots(ctx, repo, []string{id})
 }

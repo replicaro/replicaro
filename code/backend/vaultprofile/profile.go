@@ -174,10 +174,13 @@ type BackupJob struct {
 	// omitempty. SourceKind above follows the same rule: it is written only
 	// for a source that isn't a folder ("file", or "unknown" for a recovered
 	// job not yet bound anywhere), so a folder job's entry is byte-for-byte
-	// what it was before file sources existed.
+	// what it was before file sources existed. SkipCloudOnlyFiles is the
+	// same: only a profile of a job that has it on can't be read by a version
+	// that predates it.
 	SkipNoBackupFolders     bool                  `json:"skipNoBackupFolders,omitempty"`
 	SkipCacheDirFolders     bool                  `json:"skipCacheDirFolders,omitempty"`
 	SkipMarkerFileName      string                `json:"skipMarkerFileName,omitempty"`
+	SkipCloudOnlyFiles      bool                  `json:"skipCloudOnlyFiles,omitempty"`
 	Tag                     string                `json:"tag"`
 	BeforeScriptPath        string                `json:"beforeScriptPath,omitempty"`
 	BeforeScriptMustSucceed bool                  `json:"beforeScriptMustSucceed,omitempty"`
@@ -267,6 +270,7 @@ func BuildProfile(repo models.Repository, jobs []models.BackupJob, dormant []Bac
 			Exclusions: job.Excludes, Tag: job.Tag, BeforeScriptPath: job.BeforeScriptPath,
 			SkipNoBackupFolders: job.SkipNoBackupFolders, SkipCacheDirFolders: job.SkipCacheDirFolders,
 			SkipMarkerFileName:      job.SkipMarkerFileName,
+			SkipCloudOnlyFiles:      job.SkipCloudOnlyFiles,
 			BeforeScriptMustSucceed: job.BeforeScriptMustSucceed, AfterScriptPath: job.AfterScriptPath,
 			AfterScriptMustSucceed: job.AfterScriptMustSucceed, EngineSettings: job.EngineSettings,
 			Enabled: job.Enabled, TargetVaultUUIDs: targets,

@@ -324,6 +324,31 @@ func DiscardKopiaReconnectArtifacts(repositoryID, token string) error {
 	return CleanupKopiaFilesystemReconnect(paths)
 }
 
+// RevertKopiaReconnect undoes one reconnect intent that will not be finished:
+// the config that was in use before it becomes the active one again, and the
+// intent's copies are removed. It works from every state of the intent and can be
+// repeated. An active config that isn't the staged one was never replaced, or is
+// back already, and is left alone.
+func RevertKopiaReconnect(repositoryID, token, priorSHA, stagedSHA string) error {
+	paths, err := kopiaReconnectPaths(&kopiaEngine{}, models.Repository{ID: repositoryID, Engine: KopiaID}, token)
+	if err != nil {
+		return err
+	}
+	activeSHA, err := fingerprintRegularFile(paths.Active)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err == nil && activeSHA == stagedSHA && activeSHA != priorSHA {
+		if previousSHA, err := fingerprintRegularFile(paths.Previous); err != nil || previousSHA != priorSHA {
+			return fmt.Errorf("saved prior Kopia configuration does not match reconnect intent")
+		}
+		if err := appdata.AtomicReplace(paths.Previous, paths.Active); err != nil {
+			return err
+		}
+	}
+	return CleanupKopiaFilesystemReconnect(paths)
+}
+
 func CleanupKopiaFilesystemReconnect(paths KopiaFilesystemReconnectPaths) error {
 	var result error
 	for _, path := range []string{paths.Staged, paths.Previous} {

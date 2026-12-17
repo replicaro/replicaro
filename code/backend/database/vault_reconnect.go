@@ -32,40 +32,49 @@ func reconnectWorkerColumns(worker string) (since, last string, err error) {
 	return "", "", fmt.Errorf("unknown reconnect worker %q", worker)
 }
 
+// ReconnectReasonRecoveryProfile is the only saved reason so far: the vault's
+// recovery profile (the root, or this computer's own profile) can't be opened
+// with the saved password. Every other cause saves an empty reason.
+const ReconnectReasonRecoveryProfile = "recovery_profile"
+
 // MarkVaultReconnectRequired sets the vault's reconnect state and records
 // which job kind or worker set it. It reports true only for the call that
 // actually changed the state from clear to set, so concurrent setters (a
 // backup and a worker failing together) produce one set of messages. An
 // already set state keeps its original source: that source's next success is
-// what clears it.
-func MarkVaultReconnectRequired(db *sql.DB, repositoryID, source string, at time.Time) (bool, error) {
+// what clears it. It also keeps its reason, except that an empty one is filled
+// in when this failure has one; that never counts as setting the state again.
+func MarkVaultReconnectRequired(db *sql.DB, repositoryID, source, reason string, at time.Time) (bool, error) {
 	if repositoryID == "" || source == "" {
 		return false, fmt.Errorf("reconnect state needs a vault and a source")
 	}
 	result, err := db.Exec(`INSERT INTO vault_reconnect_state
-		(repository_id, reconnect_required, reconnect_source, reconnect_set_at)
-		VALUES (?, 1, ?, ?)
+		(repository_id, reconnect_required, reconnect_source, reconnect_set_at, reconnect_reason)
+		VALUES (?, 1, ?, ?, ?)
 		ON CONFLICT(repository_id) DO UPDATE SET
 			reconnect_required = 1,
 			reconnect_source = excluded.reconnect_source,
-			reconnect_set_at = excluded.reconnect_set_at
+			reconnect_set_at = excluded.reconnect_set_at,
+			reconnect_reason = excluded.reconnect_reason
 		WHERE vault_reconnect_state.reconnect_required = 0`,
-		repositoryID, source, at.UTC().Format(time.RFC3339Nano))
+		repositoryID, source, at.UTC().Format(time.RFC3339Nano), reason)
 	if err != nil {
 		return false, err
 	}
 	count, err := result.RowsAffected()
-	if err != nil {
-		return false, err
+	if err != nil || count == 1 || reason == "" {
+		return err == nil && count == 1, err
 	}
-	return count == 1, nil
+	_, err = db.Exec(`UPDATE vault_reconnect_state SET reconnect_reason = ?
+		WHERE repository_id = ? AND reconnect_required = 1 AND reconnect_reason = ''`, reason, repositoryID)
+	return false, err
 }
 
 // ClearVaultReconnectRequired clears the state only when source is the job
 // kind or worker that set it. It reports whether it cleared anything.
 func ClearVaultReconnectRequired(db *sql.DB, repositoryID, source string) (bool, error) {
 	result, err := db.Exec(`UPDATE vault_reconnect_state
-		SET reconnect_required = 0, reconnect_source = '', reconnect_set_at = ''
+		SET reconnect_required = 0, reconnect_source = '', reconnect_set_at = '', reconnect_reason = ''
 		WHERE repository_id = ? AND reconnect_required = 1 AND reconnect_source = ?`,
 		repositoryID, source)
 	if err != nil {

@@ -681,6 +681,35 @@ export function completedBackupHeading(header: string, completedWithIssues: bool
         : header;
 }
 
+// A restore of selected items logs one JSON record with a result per item.
+// What went wrong outside the engine is only in that record, such as a
+// destination folder that couldn't be created, so without these lines the
+// summary would say that nothing was found. What the engine itself reported
+// isn't repeated here: every engine run of the restore has a section of its own
+// before this record, and its errors are collected from there. The record's copy
+// is the engine's whole output, which for Restic is unformatted JSON.
+// Plain-text restore sections don't need this: their lines are collected as
+// they are.
+//
+// In a cancelled restore the item the cancel stopped is left out. Its record
+// can say that the engine couldn't be prepared, which was only the cancel.
+function restoreItemDiagnostics(body: string, cancelled: boolean): string[] {
+    let items: unknown;
+    try { items = record(JSON.parse(body))?.items; } catch { return []; }
+    if (!Array.isArray(items)) return [];
+    const text = (value: unknown) => typeof value === "string" ? value.trim() : "";
+    return items.map(record).flatMap((item) => {
+        if (item?.orchestrationStatus !== "failed" || (cancelled && item.status !== "failed" && item.status !== "completed_with_issues")) return [];
+        const error = item.domain === "native" ? "" : text(item.error);
+        const reason = text(item.orchestrationError);
+        // The reason often repeats the error and adds the system's own message.
+        const detail = reason.includes(error) ? reason : error.includes(reason) ? error : `${error} · ${reason}`;
+        // The version of a single-file source has no path inside its source.
+        const name = text(item.path) || text(item.destinationRelative) || `snapshot ${text(item.snapshotId)}`;
+        return detail ? [`${name}: ${detail.replace(/\s*[\r\n]+\s*/g, " ")}`] : [];
+    });
+}
+
 const trimSectionLines = (text: string) => text.replace(/^(?:[ \t]*\r?\n)+|(?:\r?\n[ \t]*)+$/g, "");
 
 export function formatOperationLogText(text: string, pageEngine?: NativeEngine, diagnostics?: string[], completedWithIssues = false, presentation: LogPresentation = {}) {
@@ -702,6 +731,7 @@ export function formatOperationLogText(text: string, pageEngine?: NativeEngine, 
         const failedSection = ["failed", "warning", "interrupted"].includes(status);
         const hiddenSection = presentation.concise && ["metadata_cache", "backup_admission"].includes(sectionKind);
         if (failedSection) {
+            if (component === "replicaro" && sectionKind === "restore") diagnostics?.push(...restoreItemDiagnostics(body, status === "interrupted"));
             if (presentation.maintenanceOnly || hiddenSection) diagnostics?.push(`${component} ${sectionKind}: ${status}`);
             if (!presentation.maintenanceOnly && !/^\s*[[{]/.test(body) && !body.includes("Restic retention details")) {
                 body.split(/\r?\n/).map(line => line.trim()).filter(Boolean).forEach(line => diagnostics?.push(line));

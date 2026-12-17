@@ -22,7 +22,7 @@ const HelperVersion = "storage_probe_v6"
 // when the kind isn't known yet (a new job, the first binding of a recovered
 // or imported job, Update job source): a folder there gets exactly the
 // source probe, and anything else goes through the file rules. Folder jobs
-// that are already bound keep using "source" and never pay for an extra call.
+// that are already bound keep using "source", which never looks for a file.
 const (
 	ProbeSource      = "source"
 	ProbeVault       = "vault"
@@ -49,6 +49,17 @@ const (
 const (
 	PathKindFolder = "folder"
 	PathKindFile   = "file"
+)
+
+// What a source folder's path itself is, when it isn't the folder (see
+// folderLink). The two are told apart because the engines treat them
+// differently: Kopia follows a symbolic link but fails on a junction, while
+// Restic follows neither.
+const (
+	FolderLinkSymbolic = "symbolic_link"
+	// FolderLinkJunction is any Windows mount-point reparse point: a junction,
+	// or a volume mounted in a folder (C:\Mounts\Disk2).
+	FolderLinkJunction = "junction"
 )
 
 // Recorded mount point states reported when the folder itself is missing.
@@ -116,10 +127,17 @@ type HelperResponse struct {
 	// the host saves by writing a new file and renaming it over the old one,
 	// the bind mount keeps pointing at the old file, so the container goes on
 	// reading the old content and backups would silently store stale data.
-	// The folder probes never carry these fields, so their responses look
-	// exactly as they did before file sources existed.
+	// The folder probes never carry these two fields.
 	Kind      string `json:"kind,omitempty"`
 	MountRoot bool   `json:"mount_root,omitempty"`
+	// FolderLink says that a source folder was opened through a link: the last
+	// component of the path is itself a symbolic link (FolderLinkSymbolic) or,
+	// on Windows, a mount-point reparse point (FolderLinkJunction). It is empty
+	// for an ordinary folder and answered only to the source and source_any
+	// probes, next to the folder's facts. It describes the path and refuses
+	// nothing here: which engines can't back such a folder up is decided in
+	// storageavailability.
+	FolderLink string `json:"folder_link,omitempty"`
 }
 
 // Facts returns the facts observed for the opened folder.
@@ -277,7 +295,71 @@ func probeFolder(path string, readEntry bool) HelperResponse {
 			return response
 		}
 	}
-	return openedResponse(file, path)
+	response := openedResponse(file, path)
+	if readEntry {
+		response.FolderLink = folderLink(path)
+	}
+	return response
+}
+
+// folderLink says whether the last component of path is a link rather than the
+// folder itself, and which kind. A link in a parent folder doesn't count: the
+// OS resolves it before anyone looks at the last component, so every engine
+// sees an ordinary folder there.
+//
+// The path is already normalized (ValidateBindingPath), so it has no trailing
+// separator that would make the OS follow the link first. An error means "not
+// a link": the folder has just been opened and listed, and a failed extra look
+// must not turn a readable source into an unavailable one.
+func folderLink(path string) string {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return ""
+	}
+	_, err = os.Readlink(path)
+	return folderLinkKind(info.Mode(), err)
+}
+
+// folderLinkKind classifies a folder's path from its Lstat mode and the result
+// of reading it as a link.
+//
+// Readlink succeeds only for a symbolic link and, on Windows, for a mount-point
+// reparse point. Deduplicated folders and DFS links are reparse points too, but
+// Readlink refuses them, so they are not links here and are not refused. Restic
+// saves them as folders. Kopia accepts a deduplicated folder but can fail on
+// other tags with "unsupported source" (ENGINE_BOUNDARY.md has the details).
+// Cloud-sync folders (OneDrive, Dropbox) aren't links either: by Microsoft's
+// documentation Windows hides their reparse points from ordinary programs, so
+// this program and both engines should see plain folders. That is about the
+// folder used as the source. Restic users report that Dropbox's online-only
+// files inside it do show up, as irregular files. Neither has been run on
+// Windows. Don't replace this with a check for "any reparse point", or for
+// ModeIrregular alone.
+//
+// The mode then tells the two apart: this program's Lstat reports a symbolic
+// link as ModeSymlink and a mount point as ModeIrregular. Windows uses the
+// mount-point tag both for a junction and for a volume mounted in a folder, and
+// both count, because neither bundled engine can back them up as the source:
+//
+//   - Restic (0.20.0) decides what to save from the Lstat mode. It is built
+//     with winsymlink=0, which makes Go report every mount-point tag as a
+//     symbolic link whatever it points at, so it stores the link with nothing
+//     below it and reports success. Its VSS mode would reach a mounted volume
+//     another way, but Replicaro doesn't offer that option.
+//   - Kopia (0.23.1) is built without that setting. It sees an irregular entry
+//     and fails with "unsupported source". A Windows symbolic link it follows.
+//
+// If a later engine changes its winsymlink setting (see its go.mod), check both
+// cases again.
+func folderLinkKind(mode os.FileMode, readlinkErr error) string {
+	switch {
+	case readlinkErr != nil:
+		return ""
+	case mode&os.ModeSymlink != 0:
+		return FolderLinkSymbolic
+	default:
+		return FolderLinkJunction
+	}
 }
 
 func probeCreationParent(path string) HelperResponse {
@@ -467,8 +549,18 @@ func ValidateHelperResponse(request HelperRequest, response HelperResponse) erro
 	}
 	fileKinds := request.Kind == ProbeSourceFile || request.Kind == ProbeSourceAny
 	if !fileKinds && (response.Kind != "" || response.MountRoot) {
-		// The folder probes answer in exactly the shape they always had.
+		// Only a probe that may find a file says which kind it found.
 		return fmt.Errorf("storage helper returned a source kind to a folder probe")
+	}
+	switch response.FolderLink {
+	case "":
+	case FolderLinkSymbolic, FolderLinkJunction:
+		if response.Access != AccessOK || response.Kind == PathKindFile ||
+			request.Kind != ProbeSource && request.Kind != ProbeSourceAny {
+			return fmt.Errorf("storage helper returned an unexpected folder link")
+		}
+	default:
+		return fmt.Errorf("storage helper folder link is invalid")
 	}
 	switch response.Access {
 	case AccessOK:

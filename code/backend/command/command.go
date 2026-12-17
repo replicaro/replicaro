@@ -45,6 +45,12 @@ const (
 	// Like the host-key kinds it only picks the help shown with the generic
 	// error; the native text itself is still withheld.
 	PrivateFailureSSHAuthentication
+	// PrivateFailureNotEncrypted is rclone crypt saying that a file isn't one
+	// of its encrypted files at all, or is cut off inside a header: an empty
+	// or zero-filled file, for example. It is kept apart from
+	// PrivateFailureDecryptAuthentication, which a wrong password gives as
+	// well, because a password change treats that one specially.
+	PrivateFailureNotEncrypted
 )
 
 type PrivateOutputError struct {
@@ -374,6 +380,23 @@ func RunStreamingStdout(ctx context.Context, path string, args, env []string, ti
 	return runWithInput(ctx, path, args, childProcess{env: nativeEnvironment(env), stdout: stdout}, "", timeout, engine, false, false, nil, nil)
 }
 
+// RunPrivateStreams sends the command's standard output to stdout and its
+// standard error to stderr as they arrive, and nowhere else: nothing is kept
+// in memory or on disk, shown as live output, or put into the returned error.
+// It is for a command whose error output is data to parse and may also hold
+// values that must never be shown, such as an engine's debug log.
+//
+// The two writers are called from different goroutines. A write error from
+// either one ends the engine as described for RunStreamingStdout. Both writers
+// have received everything when this returns.
+func RunPrivateStreams(ctx context.Context, path string, args, env []string, timeout time.Duration, engine string, stdout, stderr io.Writer) error {
+	if stdout == nil || stderr == nil {
+		return &Error{Engine: engine, Err: fmt.Errorf("standard output and standard error destinations are required")}
+	}
+	_, err := runWithInput(ctx, path, args, childProcess{env: nativeEnvironment(env), stdout: stdout, stderr: stderr}, "", timeout, engine, true, false, nil, nil)
+	return err
+}
+
 // RunWithInputSecretsPrivateOutput is for commands whose standard output is
 // sensitive data. On failure, neither output stream is returned or included in
 // the public error.
@@ -427,11 +450,13 @@ func RunDiscardOutput(ctx context.Context, path string, args []string, dir strin
 // (nil inherits all of Replicaro's) and its working directory (empty keeps
 // Replicaro's). Engine and rclone children always get a non-nil environment
 // from nativeEnvironment. A non-nil stdout receives the standard output
-// instead of the in-memory buffer (RunStreamingStdout).
+// instead of the in-memory buffer (RunStreamingStdout), and a non-nil stderr
+// the standard error (RunPrivateStreams).
 type childProcess struct {
 	env    []string
 	dir    string
 	stdout io.Writer
+	stderr io.Writer
 }
 
 func runWithInput(ctx context.Context, path string, args []string, child childProcess, input string, timeout time.Duration, engine string, privateOutput, discardOutput bool, observeStderr func([]byte) error, captured *CapturedOutput) (string, error) {
@@ -472,9 +497,12 @@ func runWithInput(ctx context.Context, path string, args []string, child childPr
 	var stdoutDestination io.Writer = stdout
 	var stderrDestination io.Writer = stderr
 	streaming := child.stdout != nil
-	var streamErr error
+	var streamErr, stderrStreamErr error
 	if streaming {
 		stdoutDestination = child.stdout
+	}
+	if child.stderr != nil {
+		stderrDestination = child.stderr
 	}
 	if captured != nil {
 		stderr = newHeadTailDiagnosticBuffer(maxCapturedDiagnosticBytes)
@@ -549,7 +577,7 @@ func runWithInput(ctx context.Context, path string, args []string, child childPr
 	_ = stdoutWriter.Close()
 	_ = stderrWriter.Close()
 	// stopContext ends the process tree like commandContext does, and also when
-	// a streamed stdout destination fails. It is separate so that failure is
+	// a streamed output destination fails. It is separate so that failure is
 	// not reported as a cancellation of the command.
 	stopContext, stopForOutput := context.WithCancel(commandContext)
 	defer stopForOutput()
@@ -578,7 +606,13 @@ func runWithInput(ctx context.Context, path string, args []string, child childPr
 		}()
 		go func() {
 			defer copies.Done()
-			_, _ = io.Copy(stderrDestination, stderrPipe)
+			_, copyErr := io.Copy(stderrDestination, stderrPipe)
+			if child.stderr != nil && copyErr != nil {
+				// As for standard output above.
+				stderrStreamErr = copyErr
+				stopForOutput()
+				_, _ = io.Copy(io.Discard, stderrPipe)
+			}
 			if liveStderr != nil {
 				liveStderr.flush()
 			}
@@ -714,6 +748,9 @@ func runWithInput(ctx context.Context, path string, args []string, child childPr
 	if streamErr != nil {
 		outputErr = errors.Join(outputErr, fmt.Errorf("write standard output: %w", streamErr))
 	}
+	if stderrStreamErr != nil {
+		outputErr = errors.Join(outputErr, fmt.Errorf("write standard error: %w", stderrStreamErr))
+	}
 	raw := stdout.buffer.String()
 	diagnosticStdout := ""
 	if !privateOutput {
@@ -802,6 +839,13 @@ func classifyPrivateFailure(stderr string, storageFullMarkers ...string) Private
 	lower := strings.ToLower(stderr)
 	if strings.Contains(lower, "failed to authenticate decrypted block - bad password?") {
 		return PrivateFailureDecryptAuthentication
+	}
+	for _, marker := range []string{
+		"not an encrypted file - bad magic string", "file is too short to be encrypted", "file has truncated block header",
+	} {
+		if strings.Contains(lower, marker) {
+			return PrivateFailureNotEncrypted
+		}
 	}
 	// rclone's SFTP backend refuses a server whose host key isn't in, or
 	// differs from, the known_hosts file with these Go knownhosts errors.

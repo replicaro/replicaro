@@ -43,8 +43,9 @@ import (
 //     normalizedMetadataSnapshotRoots). A cached entry set references file
 //     rows keyed by grouping root, so it is reused only by a snapshot cataloged
 //     under the same grouping root. Keep the grouping root in that scope.
-//   - Unmanaged snapshots (no valid marker, another profile, or a job that is
-//     no longer on this computer) keep their native root.
+//   - Unmanaged snapshots (no valid marker, a former profile from before the
+//     vault was imported, or a job that is no longer on this computer) keep
+//     their native root.
 
 // MetadataGroupingRoot decides the File History grouping root of one snapshot.
 // It returns the job's immutable source for a single-root Restic snapshot that
@@ -166,7 +167,7 @@ func RefreshStaleMetadataGrouping(db *sql.DB, repositoryIDs []string) {
 	}
 }
 
-func metadataGroupingStale(ctx context.Context, db *sql.DB, repositoryID string) (bool, error) {
+func metadataGroupingStale(ctx context.Context, db *sql.DB, repositoryID string) (_ bool, err error) {
 	var engine, profileUUID string
 	if err := db.QueryRowContext(ctx, `SELECT engine,profile_uuid FROM repositories WHERE id=?`, repositoryID).
 		Scan(&engine, &profileUUID); err != nil {
@@ -193,6 +194,7 @@ func metadataGroupingStale(ctx context.Context, db *sql.DB, repositoryID string)
 	if err != nil {
 		return false, err
 	}
+	defer func() { err = handle.settle(err) }()
 	defer release()
 	rows, err := handle.readers.QueryContext(ctx, `SELECT s.snapshot_id,s.marker_status,s.marker_profile_uuid,s.marker_job_uuid,
 			r.path,r.normalized_root,r.native_user,r.native_host
@@ -292,8 +294,8 @@ type JobSnapshotTopLevelNames struct {
 // entry is ready. found is false when no vault has such a snapshot; the folder
 // check then falls back to its name-only checks. Only Replicaro's own cache is
 // read: no engine command runs and nothing is written except what opening a
-// cache handle does anyway. A vault whose cache cannot be read right now (being
-// rebuilt, closed, or incompatible) is skipped, because the check is an
+// cache handle does anyway. A vault whose cache cannot be read right now
+// (closed, being removed, or incompatible) is skipped, because the check is an
 // advisory warning and must not block the source update.
 func LatestReadyJobSnapshotTopLevelNames(ctx context.Context, db *sql.DB, jobID string) (JobSnapshotTopLevelNames, bool, error) {
 	rows, err := db.QueryContext(ctx, `SELECT r.id,r.profile_uuid FROM backup_job_targets t
@@ -335,7 +337,7 @@ func LatestReadyJobSnapshotTopLevelNames(ctx context.Context, db *sql.DB, jobID 
 	return best, found, nil
 }
 
-func latestReadyJobSnapshotInVault(ctx context.Context, db *sql.DB, repositoryID, profileUUID, jobID string) (JobSnapshotTopLevelNames, bool, error) {
+func latestReadyJobSnapshotInVault(ctx context.Context, db *sql.DB, repositoryID, profileUUID, jobID string) (_ JobSnapshotTopLevelNames, _ bool, err error) {
 	if profileUUID == "" {
 		return JobSnapshotTopLevelNames{}, false, nil
 	}
@@ -347,6 +349,7 @@ func latestReadyJobSnapshotInVault(ctx context.Context, db *sql.DB, repositoryID
 	if err != nil {
 		return JobSnapshotTopLevelNames{}, false, err
 	}
+	defer func() { err = handle.settle(err) }()
 	defer release()
 	tx, err := handle.readers.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -377,9 +380,8 @@ func latestReadyJobSnapshotInVault(ctx context.Context, db *sql.DB, repositoryID
 		FROM metadata_cache_snapshots s
 		JOIN metadata_cache_entry_sets setrow ON setrow.entry_set_id=s.entry_set_id
 		JOIN metadata_cache_snapshot_roots r ON r.repository_database_id=s.repository_database_id AND r.snapshot_id=s.snapshot_id
-		JOIN metadata_cache_state state ON state.repository_database_id=s.repository_database_id
 		CROSS JOIN metadata_cache_files f ON f.repository_database_id=s.repository_database_id AND f.root=r.normalized_root AND f.parent_path=''
-		CROSS JOIN metadata_cache_block_list_items l ON l.block_list_id=setrow.block_list_id AND l.bucket=f.file_id % state.bucket_count
+		CROSS JOIN metadata_cache_block_list_items l ON l.block_list_id=setrow.block_list_id AND l.bucket=f.file_id % setrow.bucket_count
 		CROSS JOIN metadata_cache_block_entries e ON e.block_id=l.block_id AND e.file_id=f.file_id
 		WHERE s.repository_database_id=? AND s.snapshot_id=? AND f.name<>''`, repositoryDatabaseID, result.SnapshotID)
 	if err != nil {

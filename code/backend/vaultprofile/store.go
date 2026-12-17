@@ -73,6 +73,34 @@ var ErrPasswordChangeAuthority = errors.New("vault-password change authority cha
 var errReconnectRequired = errors.New("vault reconnect required")
 var errSavedVaultPasswordDecrypt = errors.New("saved vault password could not decrypt protected sidecar")
 
+// errProtectedObjectNotEncrypted marks a protected object that rclone crypt
+// doesn't recognise as one of its files (an empty or zero-filled file, or one
+// cut off inside a header). No password opens it. Everything that reports an
+// unreadable recovery profile treats it like errSavedVaultPasswordDecrypt;
+// only the password change keeps the two apart (pendingObjectContentInvalid).
+var errProtectedObjectNotEncrypted = errors.New("protected sidecar object is not a readable encrypted file")
+
+// ErrRecoveryProfileUnreadable is matched (errors.Is) by the explained error
+// for a root, or this computer's own profile, that can't be opened with the
+// saved password. The vault's saved reconnect state keeps it as its reason, so
+// the vault card can show the recovery-profile text instead of the general one.
+var ErrRecoveryProfileUnreadable = errors.New("vault recovery profile can't be opened")
+
+type recoveryProfileUnreadableError struct{ message string }
+
+func (e *recoveryProfileUnreadableError) Error() string { return e.message }
+func (e *recoveryProfileUnreadableError) Is(target error) bool {
+	return target == ErrRecoveryProfileUnreadable
+}
+
+// ErrRecoveryObjectChanged is matched (errors.Is) by the refusal of a confirmed
+// repair or replacement (PublishOptions.ReplaceUnreadable) whose object is no
+// longer in the state the user reviewed: the main copy opens again, or the
+// previous copy is not the reviewed one. A connection that takes over the vault
+// answers with it as well when it finds a root it can't go on from. The vault
+// has to be reviewed again.
+var ErrRecoveryObjectChanged = errors.New("vault recovery profile changed before publication")
+
 type reconnectRequiredError struct{ err error }
 
 func (e *reconnectRequiredError) Error() string { return e.err.Error() }
@@ -296,6 +324,11 @@ type ReadResult struct {
 	Data       []byte
 	Generation string
 	Degraded   bool
+	// Undecryptable is set only by ReadForRecovery: a copy is there but the
+	// password doesn't open it. A wrong password and a damaged file look the
+	// same to rclone crypt, so the caller has to find out which one it is
+	// before it offers to replace anything.
+	Undecryptable bool
 }
 
 // OwnershipObjects contains the exact protected records needed to present a
@@ -334,24 +367,65 @@ func (a RootCareAuthority) AssertRepositoryOwner(repo models.Repository) error {
 	return nil
 }
 
-const savedVaultPasswordFailureMessage = "The saved vault encryption password no longer unlocks this vault. It may have been changed. Select Reconnect and enter the current vault encryption password."
+// The one message for a recovery profile that can't be opened with the saved
+// password. It names both possible causes on purpose: pinned rclone crypt fails
+// a wrong password, a flipped byte and a cut-off file with the same
+// "failed to authenticate decrypted block - bad password?", so the cause can't
+// be told from the file. Don't split it into a password text and a damage text.
+const (
+	recoveryProfileUnreadableMessage = "Replicaro can't open this vault's recovery profile. The vault encryption password may have changed, or the recovery profile may be corrupt. Select Reconnect and enter the current vault encryption password."
+	recoveryProfileDataSafeMessage   = "Your backed up data is separate from the recovery profile, and your backed up data is likely safe and unaffected."
+	// An integrity check reads archived objects, which a cold storage vault
+	// would have to retrieve first, so it is not suggested for one.
+	recoveryProfileIntegrityCheckAdvice = "However, just to be sure, you are strongly encouraged to run an integrity check (from vault settings) after you have successfully reconnected to the vault."
+)
 
-// IsVaultPasswordDecryptionFailure recognizes only the secret-free marker from
-// a protected crypt read, without hiding a separate post-command failure.
-func IsVaultPasswordDecryptionFailure(err error) bool {
-	return !hasStorePostCommandFailure(err) && errors.Is(err, errSavedVaultPasswordDecrypt)
+// RecoveryProfileUnreadableMessage returns that message in English, as logs
+// and operation output show it.
+func RecoveryProfileUnreadableMessage(coldStorage bool) string {
+	message := recoveryProfileUnreadableMessage + "\n\n" + recoveryProfileDataSafeMessage
+	if !coldStorage {
+		message += " " + recoveryProfileIntegrityCheckAdvice
+	}
+	return message
 }
 
-// ExplainSavedVaultPasswordFailure consumes only the safe marker emitted at
-// the protected rclone-crypt read boundary.
-func ExplainSavedVaultPasswordFailure(err error) error {
+// IsVaultPasswordDecryptionFailure recognizes only the secret-free markers of a
+// protected object that rclone crypt couldn't open, without hiding a separate
+// post-command failure.
+func IsVaultPasswordDecryptionFailure(err error) bool {
+	return !hasStorePostCommandFailure(err) &&
+		(errors.Is(err, errSavedVaultPasswordDecrypt) || errors.Is(err, errProtectedObjectNotEncrypted))
+}
+
+// IsRecoveryObjectUnusable reports a conclusive finding about one protected
+// object: it is missing, damaged, or the password doesn't open it. A network,
+// sign-in, timeout or cleanup failure says nothing about the object and is
+// never reported here.
+func IsRecoveryObjectUnusable(err error) bool {
+	if err == nil || hasStorePostCommandFailure(err) ||
+		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	return IsVaultPasswordDecryptionFailure(err) || isRecoverableProfileRead(err) || errors.Is(err, os.ErrNotExist)
+}
+
+// ExplainRecoveryProfileFailure turns the safe markers emitted at the protected
+// rclone-crypt read boundary into the message the user sees, classified as
+// reconnect-required. Use it for the root and for this computer's own profile.
+// Another computer's unreadable profile is not a reason to reconnect this one.
+func ExplainRecoveryProfileFailure(err error, coldStorage bool) error {
 	if err == nil {
 		return nil
 	}
 	if IsVaultPasswordDecryptionFailure(err) {
-		return reconnectRequired(errors.New(savedVaultPasswordFailureMessage))
+		return reconnectRequired(&recoveryProfileUnreadableError{message: RecoveryProfileUnreadableMessage(coldStorage)})
 	}
 	return err
+}
+
+func (s Store) explainUnreadable(err error) error {
+	return ExplainRecoveryProfileFailure(err, s.Repository.ColdStorage)
 }
 
 type PublishOptions struct {
@@ -362,6 +436,20 @@ type PublishOptions struct {
 	// Binding state is computer-local and absent from profiles: a changed source
 	// must match a database-validated definition, not merely the requested bytes.
 	PersistedJobSources map[string]string
+	// ReplaceUnreadable is set only for a repair or a replacement the user
+	// confirmed in Reconnect or Connect. Without it an undecryptable main copy
+	// stops every publication, because it may simply be encrypted with a
+	// password this computer doesn't have yet; overwriting it could undo another
+	// computer's password change. Background work must never set it.
+	//
+	// With it the main copy must still be unusable (missing, damaged or
+	// undecryptable). ExpectedCurrentSHA256 says what was confirmed: the digest
+	// of the previous copy being repaired from, or empty when no copy opens and
+	// the object is created again. Anything else is ErrRecoveryObjectChanged.
+	//
+	// It also leaves no previous copy behind that doesn't open, so a publication
+	// repeated after an interruption still completes that copy.
+	ReplaceUnreadable bool
 }
 
 func (s Store) session(ctx context.Context) (session *storeSession, err error) {
@@ -649,6 +737,8 @@ func runStoreRclone(
 		// Discard native text here, before persistent-session output withholding,
 		// so the durable classification carries no secret-bearing error chain.
 		nativeErr = errSavedVaultPasswordDecrypt
+	} else if rcloneCryptReadNotEncrypted(args, nativeErr) {
+		nativeErr = errProtectedObjectNotEncrypted
 	}
 	if binding == nil {
 		if nativeErr != nil {
@@ -689,6 +779,11 @@ func rcloneCryptReadDecryptionFailure(args []string, err error) bool {
 	return command.PrivateOutputFailureKind(err) == command.PrivateFailureDecryptAuthentication
 }
 
+func rcloneCryptReadNotEncrypted(args []string, err error) bool {
+	return len(args) >= 2 && args[0] == "cat" && args[1] == sidecarRemote && err != nil &&
+		command.PrivateOutputFailureKind(err) == command.PrivateFailureNotEncrypted
+}
+
 func (s Store) Exists(ctx context.Context) (exists bool, err error) {
 	canonical, previous, _, _, err := s.objectNames()
 	if err != nil {
@@ -711,6 +806,18 @@ func (s Store) Exists(ctx context.Context) (exists bool, err error) {
 	return canonicalExists || previousExists, nil
 }
 
+// HasProfiles reports whether the vault holds any computer's profile, without
+// reading one.
+func (s Store) HasProfiles(ctx context.Context, max int) (present bool, err error) {
+	session, err := s.session(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer s.finishSession(ctx, session, &err)
+	objects, err := boundedProfileObjects(ctx, session, max)
+	return len(objects) != 0, err
+}
+
 func (s Store) Read(ctx context.Context) ([]byte, error) {
 	result, err := s.ReadDetailed(ctx)
 	return result.Data, err
@@ -723,6 +830,58 @@ func (s Store) ReadDetailed(ctx context.Context) (result ReadResult, err error) 
 	}
 	defer s.finishSession(ctx, session, &err)
 	return s.readDetailed(ctx, session)
+}
+
+// ReadForRecovery reads an object for a Reconnect or Connect review after
+// ReadDetailed found its main copy unusable. Unlike ReadDetailed it also tries
+// the previous copy when the main copy can't be decrypted, and it reports "no
+// copy opens" as a result (no data, empty Generation) instead of an error. An
+// error here is always ambiguous: the storage couldn't be read, or the record
+// must not be replaced (an invalid cold-storage declaration, a foreign
+// identity).
+//
+// What it returns is only good for a review the user has to confirm. Never use
+// a previous copy from here to authorize an operation or a background write:
+// the main copy may be fine and only encrypted with a newer password.
+func (s Store) ReadForRecovery(ctx context.Context) (result ReadResult, err error) {
+	session, err := s.session(ctx)
+	if err != nil {
+		return ReadResult{}, err
+	}
+	defer s.finishSession(ctx, session, &err)
+	validate := s.validateRecord
+	if s.ProfileUUID == "" && s.Repository.NativeRepositoryID == "" {
+		// The vault's identity isn't known yet; see ReadDiscoveryRootDetailed.
+		validate = s.validateDiscoveryRootRecord
+	}
+	return s.readForRecoveryInSession(ctx, session, validate)
+}
+
+func (s Store) readForRecoveryInSession(
+	ctx context.Context, session *storeSession, validate func([]byte) error,
+) (result ReadResult, err error) {
+	canonical, previous, _, _, err := s.objectNames()
+	if err != nil {
+		return ReadResult{}, err
+	}
+	for _, candidate := range []struct {
+		name, generation string
+		degraded         bool
+	}{{canonical, "canonical", false}, {previous, "previous", true}} {
+		data, readErr := s.readObjectBoundedValidated(ctx, session, candidate.name, validate)
+		if readErr == nil {
+			result.Data, result.Generation, result.Degraded = data, candidate.generation, candidate.degraded
+			return result, nil
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ReadResult{}, ctxErr
+		}
+		if !IsRecoveryObjectUnusable(readErr) {
+			return ReadResult{}, readErr
+		}
+		result.Undecryptable = result.Undecryptable || IsVaultPasswordDecryptionFailure(readErr)
+	}
+	return result, nil
 }
 
 // ReadDiscoveryRootDetailed reads only the root when connecting storage whose
@@ -814,7 +973,7 @@ func (s Store) ReadOwnershipObjects(ctx context.Context, localProfileUUID string
 	}
 	result.Local, err = s.ForProfile(localProfileUUID).readDetailed(ctx, session)
 	if err != nil {
-		return result, fmt.Errorf("verify vault profile attachment: %w", err)
+		return result, fmt.Errorf("verify vault profile attachment: %w", s.explainUnreadable(err))
 	}
 	if _, err := ValidateAttachmentResult(
 		result.Local, s.Repository.ID, localProfileUUID,
@@ -836,7 +995,26 @@ func (s Store) ReadOwnershipObjects(ctx context.Context, localProfileUUID string
 // ScanProfiles visits at most max authoritative canonical profile objects.
 // Each protected object is bounded and decoded independently, so discovery
 // never retains an unbounded remote profile set in memory.
-func (s Store) ScanProfiles(ctx context.Context, max int, visit func(Profile, []byte) error) (err error) {
+func (s Store) ScanProfiles(ctx context.Context, max int, visit func(Profile, []byte) error) error {
+	if visit == nil {
+		return fmt.Errorf("bounded vault profile scan is invalid")
+	}
+	return s.scanProfiles(ctx, max, false, func(_ string, result ReadResult, profile Profile) error {
+		return visit(profile, result.Data)
+	})
+}
+
+// ScanProfilesForReview is ScanProfiles for a Reconnect or Connect review. One
+// computer's unreadable profile must not keep another computer from repairing
+// its own, so a profile no copy of which opens is reported to visit with an
+// empty Generation and a zero Profile instead of ending the scan. As in
+// ReadForRecovery, the previous copy is also tried when the main copy can't be
+// decrypted, and Degraded says so. An ambiguous read failure still ends it.
+func (s Store) ScanProfilesForReview(ctx context.Context, max int, visit func(profileUUID string, result ReadResult, profile Profile) error) error {
+	return s.scanProfiles(ctx, max, true, visit)
+}
+
+func (s Store) scanProfiles(ctx context.Context, max int, review bool, visit func(string, ReadResult, Profile) error) (err error) {
 	if s.ProfileUUID != "" || max < 1 || visit == nil {
 		return fmt.Errorf("bounded vault profile scan is invalid")
 	}
@@ -861,10 +1039,33 @@ func (s Store) ScanProfiles(ctx context.Context, max int, visit func(Profile, []
 		// Store would otherwise parse profile bytes as a vault root before the
 		// explicit path/profile identity check below.
 		profileStore := s.ForProfile(profileUUID)
+		result := ReadResult{Generation: "canonical"}
+		// Without a main copy the listing hands over the previous one as the
+		// only candidate (see boundedProfileObjects).
+		usePrevious := candidate.canonicalName == candidate.previousName
+		unusable := func(err error) bool {
+			if !review {
+				return isRecoverableProfileRead(err)
+			}
+			result.Undecryptable = result.Undecryptable || IsVaultPasswordDecryptionFailure(err)
+			return ctx.Err() == nil && IsRecoveryObjectUnusable(err)
+		}
 		data, readErr := profileStore.readObject(ctx, session, candidate.canonicalName, candidate.canonical)
-		if readErr != nil && candidate.hasPrevious && isRecoverableProfileRead(readErr) {
+		if readErr != nil && candidate.hasPrevious && unusable(readErr) {
+			usePrevious = true
 			data, readErr = profileStore.readObject(ctx, session, candidate.previousName, candidate.previous)
 		}
+		if usePrevious {
+			result.Generation, result.Degraded = "previous", true
+		}
+		if readErr != nil && review && unusable(readErr) {
+			result.Generation, result.Degraded = "", false
+			if visitErr := visit(profileUUID, result, Profile{}); visitErr != nil {
+				return visitErr
+			}
+			continue
+		}
+		result.Data = data
 		if readErr != nil {
 			return fmt.Errorf("read authoritative vault profile: %w", readErr)
 		}
@@ -875,7 +1076,7 @@ func (s Store) ScanProfiles(ctx context.Context, max int, visit func(Profile, []
 		if profile.ProfileUUID != profileUUID || profile.VaultUUID != s.Repository.ID {
 			return reconnectRequired(fmt.Errorf("vault profile identity does not match its protected path"))
 		}
-		if visitErr := visit(profile, data); visitErr != nil {
+		if visitErr := visit(profileUUID, result, profile); visitErr != nil {
 			return visitErr
 		}
 	}
@@ -961,7 +1162,9 @@ func (s Store) AssertAttachment(ctx context.Context, clientUUID string, generati
 	}
 	result, err := s.ReadDetailed(ctx)
 	if err != nil {
-		return fmt.Errorf("verify vault profile attachment: %w", err)
+		// An own profile that can't be opened needs the same reconnect as an
+		// unreadable root. Callers use this only for this computer's profile.
+		return fmt.Errorf("verify vault profile attachment: %w", s.explainUnreadable(err))
 	}
 	_, err = ValidateAttachmentResult(result, s.Repository.ID, s.ProfileUUID, clientUUID, generation)
 	return err
@@ -1005,7 +1208,7 @@ func ValidateAttachmentResult(
 func (s Store) AssertRootIdentity(ctx context.Context) error {
 	result, err := s.ReadDetailed(ctx)
 	if err != nil {
-		return fmt.Errorf("verify protected vault root: %w", ExplainSavedVaultPasswordFailure(err))
+		return fmt.Errorf("verify protected vault root: %w", s.explainUnreadable(err))
 	}
 	_, err = ValidateRootIdentityResult(result, s.Repository)
 	return err
@@ -1030,7 +1233,7 @@ func ValidateRootIdentityResult(result ReadResult, repository models.Repository)
 func (s Store) AssertRootOwner(ctx context.Context, clientUUID, profileUUID string, generation int64) error {
 	rootResult, err := s.ReadDetailed(ctx)
 	if err != nil {
-		return fmt.Errorf("verify vault owner: %w", ExplainSavedVaultPasswordFailure(err))
+		return fmt.Errorf("verify vault owner: %w", s.explainUnreadable(err))
 	}
 	if rootResult.Degraded || rootResult.Generation != "canonical" {
 		// A previous root can support recovery, but it cannot prove current vault
@@ -1059,7 +1262,7 @@ func (s Store) AssertRootOwner(ctx context.Context, clientUUID, profileUUID stri
 func (s Store) ReadRootCareAuthority(ctx context.Context) (RootCareAuthority, error) {
 	result, err := s.ReadDetailed(ctx)
 	if err != nil {
-		return RootCareAuthority{}, fmt.Errorf("verify protected vault care: %w", ExplainSavedVaultPasswordFailure(err))
+		return RootCareAuthority{}, fmt.Errorf("verify protected vault care: %w", s.explainUnreadable(err))
 	}
 	if result.Degraded {
 		return RootCareAuthority{}, fmt.Errorf("protected vault care requires the canonical root")
@@ -1079,6 +1282,9 @@ func (s Store) ReadRootCareAuthority(ctx context.Context) (RootCareAuthority, er
 	}
 	ownerResult, err := s.ForProfile(root.VaultOwner.ProfileUUID).ReadDetailed(ctx)
 	if err != nil {
+		if root.VaultOwner.ProfileUUID == s.Repository.ProfileUUID {
+			err = s.explainUnreadable(err)
+		}
 		return RootCareAuthority{}, fmt.Errorf("verify protected vault owner profile: %w", err)
 	}
 	if ownerResult.Degraded {
@@ -1260,10 +1466,11 @@ func (s Store) publishUnderLock(ctx context.Context, plaintext []byte, options P
 	}
 	pendingObject := pendingPrefix + options.OperationID
 	currentData, currentValid, canonicalInvalid := []byte(nil), false, false
+	alreadyPublished := false
 	if current, exists := objects[canonical]; exists {
 		currentData, err = s.readObject(ctx, session, canonical, current)
-		if err != nil && !isRecoverableProfileRead(err) {
-			return fmt.Errorf("read current vault recovery profile: %w", err)
+		if err != nil && !isRecoverableProfileRead(err) && !(options.ReplaceUnreadable && IsRecoveryObjectUnusable(err)) {
+			return fmt.Errorf("read current vault recovery profile: %w", s.explainUnreadable(err))
 		}
 		currentValid = err == nil
 		canonicalInvalid = err != nil
@@ -1280,21 +1487,43 @@ func (s Store) publishUnderLock(ctx context.Context, plaintext []byte, options P
 				return fmt.Errorf("vault-password change is in progress; ordinary recovery-profile publication is blocked")
 			}
 		}
-		if currentValid && string(currentData) == string(plaintext) {
+		alreadyPublished = currentValid && string(currentData) == string(plaintext)
+		if alreadyPublished && !options.ReplaceUnreadable {
 			cleanupProfileObject(ctx, session, pendingObject)
 			return nil
 		}
 		if options.CreateOnly {
 			return fmt.Errorf("vault recovery profile appeared after preview; check the vault again")
 		}
+		if currentValid && !alreadyPublished && options.ReplaceUnreadable {
+			return fmt.Errorf("%w: the main copy opens again", ErrRecoveryObjectChanged)
+		}
 	}
-	previousData, previousValid := []byte(nil), false
+	previousData, previousValid, previousUnusable := []byte(nil), false, false
 	if previousStat, exists := objects[previous]; exists {
 		previousData, err = s.readObject(ctx, session, previous, previousStat)
-		if err != nil && !isRecoverableProfileRead(err) {
-			return fmt.Errorf("read previous vault recovery profile: %w", err)
+		// A previous copy that can't be opened doesn't matter while the main
+		// copy opens: the publication below overwrites the previous copy with
+		// the main one anyway, and password-change fences are never written to
+		// a previous copy, so nothing is missed. Stopping here would leave a
+		// vault with one damaged previous copy unable to publish ever again.
+		tolerated := (currentValid || options.ReplaceUnreadable) && IsRecoveryObjectUnusable(err)
+		if err != nil && !isRecoverableProfileRead(err) && !tolerated {
+			return fmt.Errorf("read previous vault recovery profile: %w", s.explainUnreadable(err))
 		}
 		previousValid = err == nil
+		previousUnusable = err != nil
+	}
+	if alreadyPublished {
+		// A confirmed replacement that stopped right after it wrote the main
+		// copy: only the previous copy may be left to do.
+		if previousUnusable {
+			if err := s.copyCanonicalToPrevious(ctx, session, canonical, previous, plaintext); err != nil {
+				return err
+			}
+		}
+		cleanupProfileObject(ctx, session, pendingObject)
+		return nil
 	}
 	if !currentValid && previousValid {
 		fenced := false
@@ -1311,6 +1540,13 @@ func (s Store) publishUnderLock(ctx context.Context, plaintext []byte, options P
 	}
 	if options.CreateOnly && !canonicalInvalid && previousValid {
 		return fmt.Errorf("vault recovery profile appeared after preview; check the vault again")
+	}
+	// The same question is asked again right before the overwrite. It is asked
+	// here as well because the job-source check below compares with whatever
+	// previous copy opens: for one that isn't the reviewed copy it could end in
+	// an error that a new review can't clear.
+	if options.ReplaceUnreadable && !confirmedReplacementBasis(previousData, previousValid, options.ExpectedCurrentSHA256) {
+		return fmt.Errorf("%w: the previous copy is not the reviewed one", ErrRecoveryObjectChanged)
 	}
 	if s.ProfileUUID != "" {
 		basis := currentData
@@ -1333,7 +1569,7 @@ func (s Store) publishUnderLock(ctx context.Context, plaintext []byte, options P
 			expectedCurrentSHA256 = fmt.Sprintf("%x", sha256.Sum256(basis))
 		}
 	}
-	if expectedCurrentSHA256 != "" {
+	if expectedCurrentSHA256 != "" && !options.ReplaceUnreadable {
 		if err := s.ensureExpectedCurrent(ctx, session, expectedCurrentSHA256); err != nil {
 			return err
 		}
@@ -1369,18 +1605,24 @@ func (s Store) publishUnderLock(ctx context.Context, plaintext []byte, options P
 				return err
 			}
 		}
-		if _, err := session.run(ctx, "copyto", sidecarRemote+canonical, sidecarRemote+previous, "--ignore-times"); err != nil {
-			return fmt.Errorf("preserve previous vault recovery profile: %w", err)
-		}
-		preserved, preserveErr := s.readObjectBounded(ctx, session, previous)
-		if preserveErr != nil {
-			return fmt.Errorf("verify previous vault recovery profile: %w", preserveErr)
-		}
-		if string(preserved) != string(currentData) {
-			return fmt.Errorf("verify previous vault recovery profile: preserved bytes differ")
+		if err := s.copyCanonicalToPrevious(ctx, session, canonical, previous, currentData); err != nil {
+			return err
 		}
 	}
-	if expectedCurrentSHA256 != "" {
+	if options.ReplaceUnreadable {
+		// Look once more right before the main copy is overwritten: the upload
+		// above can take a while, and a copy that opens by now belongs to
+		// somebody who fixed it meanwhile. Another computer writing between
+		// this read and the copy below is the accepted multi-computer risk.
+		fresh, readErr := s.readForRecoveryInSession(ctx, session, s.validateRecord)
+		if readErr != nil {
+			return fmt.Errorf("read current vault recovery profile: %w", readErr)
+		}
+		if fresh.Generation == "canonical" ||
+			!confirmedReplacementBasis(fresh.Data, fresh.Generation == "previous", options.ExpectedCurrentSHA256) {
+			return ErrRecoveryObjectChanged
+		}
+	} else if expectedCurrentSHA256 != "" {
 		if err := s.ensureExpectedCurrent(ctx, session, expectedCurrentSHA256); err != nil {
 			return err
 		}
@@ -1414,8 +1656,44 @@ func (s Store) publishUnderLock(ctx context.Context, plaintext []byte, options P
 		// restoring would turn a verification failure into a lost update.
 		return fmt.Errorf("verify published vault recovery profile: published bytes differ")
 	}
+	if options.ReplaceUnreadable && previousUnusable {
+		// An ordinary publication would overwrite this previous copy as well,
+		// but a vault password change can come first. It carries over every
+		// previous copy there is, so one that doesn't open would stop the change
+		// halfway and block the vault until the change is recovered. A previous
+		// copy that opens is the one a repair was made from, and it stays.
+		if err := s.copyCanonicalToPrevious(ctx, session, canonical, previous, plaintext); err != nil {
+			return err
+		}
+	}
 	cleanupProfileObject(ctx, session, pendingObject)
 	return nil
+}
+
+// copyCanonicalToPrevious overwrites the previous copy with the main copy, whose
+// contents the caller has just read, and reads the result back.
+func (s Store) copyCanonicalToPrevious(ctx context.Context, session *storeSession, canonical, previous string, want []byte) error {
+	if _, err := session.run(ctx, "copyto", sidecarRemote+canonical, sidecarRemote+previous, "--ignore-times"); err != nil {
+		return fmt.Errorf("preserve previous vault recovery profile: %w", err)
+	}
+	preserved, err := s.readObjectBounded(ctx, session, previous)
+	if err != nil {
+		return fmt.Errorf("verify previous vault recovery profile: %w", err)
+	}
+	if string(preserved) != string(want) {
+		return fmt.Errorf("verify previous vault recovery profile: preserved bytes differ")
+	}
+	return nil
+}
+
+// confirmedReplacementBasis reports whether the previous copy is what the user
+// confirmed for PublishOptions.ReplaceUnreadable: the reviewed previous copy
+// for a repair, or none that opens when the object is created again.
+func confirmedReplacementBasis(previous []byte, previousValid bool, expectedSHA256 string) bool {
+	if expectedSHA256 == "" {
+		return !previousValid
+	}
+	return previousValid && fmt.Sprintf("%x", sha256.Sum256(previous)) == expectedSHA256
 }
 
 func (s Store) ensureExpectedCurrent(ctx context.Context, session *storeSession, expected string) error {
@@ -1436,7 +1714,7 @@ func (s Store) ensureExpectedCurrent(ctx context.Context, session *storeSession,
 		return err
 	}
 	if !isRecoverableProfileRead(readErr) {
-		return fmt.Errorf("read current vault recovery profile: %w", readErr)
+		return fmt.Errorf("read current vault recovery profile: %w", s.explainUnreadable(readErr))
 	}
 	objects, err := profileObjects(ctx, session)
 	if err != nil {

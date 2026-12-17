@@ -21,6 +21,12 @@
 //   - A probe that never got a helper slot, because stuck checks of other
 //     storage hold them all, pauses under its own reason: this storage may be
 //     fine, and the pause ends once those checks finish.
+//   - A source folder that is itself a link is available, but not every engine
+//     can back it up. Kopia follows a symbolic link; Restic would save only the
+//     link, so a Restic target of that job fails before its backup and its
+//     retention (ErrResticLinkedSource). With a Windows junction, or a volume
+//     mounted in a folder, every target fails that way (ErrJunctionSource),
+//     because Kopia can't read those either.
 //   - Nothing is ever relocated automatically, and no path is rewritten.
 //   - There is no retry loop here. Pausing reuses the scheduler's existing
 //     catch-up (recheck at most every five minutes).
@@ -312,6 +318,11 @@ type Check struct {
 	Code       int64
 	// Observed holds the facts of the opened folder when the folder opened.
 	Observed storageidentity.Facts
+	// FolderLink is set with ResultRun when the last component of the source
+	// folder's path is itself a link, and says which kind
+	// (storageidentity.FolderLinkSymbolic or FolderLinkJunction). The decision
+	// above stays engine-neutral; linkedSourceError says which targets it stops.
+	FolderLink string
 	// Legacy is set when the stored binding still uses the retired format.
 	// The caller that owns the row's lock converts it with Observed.
 	Legacy bool
@@ -355,7 +366,7 @@ func decide(recorded storageidentity.Facts, legacy bool, response storageidentit
 	}
 	switch response.Access {
 	case storageidentity.AccessOK:
-		check := Check{Result: ResultRun, Observed: response.Facts(), Legacy: legacy}
+		check := Check{Result: ResultRun, Observed: response.Facts(), FolderLink: response.FolderLink, Legacy: legacy}
 		if legacy {
 			// First successful probe after upgrade: record whatever is observed
 			// now. The retired descriptor is deliberately not compared, so a share
@@ -504,7 +515,8 @@ func checkObservation(check Check) database.StorageAvailabilityObservation {
 	now := time.Now().UTC()
 	switch check.Result {
 	case ResultRun:
-		return database.StorageAvailabilityObservation{State: database.StorageAvailable, CheckedAt: now}
+		return database.StorageAvailabilityObservation{State: database.StorageAvailable, CheckedAt: now,
+			FolderLink: check.FolderLink}
 	case ResultPause:
 		return database.StorageAvailabilityObservation{State: database.StorageUnavailable,
 			ReasonCode: check.ReasonCode, CheckedAt: now}
@@ -548,8 +560,78 @@ func ObserveRepository(ctx context.Context, repo models.Repository, _ time.Time)
 // RequireSourcePathAvailable is the final source check at the native child
 // boundary, after hooks and immediately before the requested backup starts.
 // path is the location frozen when the run was dispatched.
+//
+// It also refuses a junction or a volume mounted in a folder, which no engine
+// can back up. Admission normally catches that first (see
+// database.sourceObservationForEngine). This repeats it on the same probe that
+// decides whether the backup may start, so a folder that was replaced by a link
+// while the run was queued, or by a before script, still doesn't reach the
+// engine or its retention.
 func RequireSourcePathAvailable(ctx context.Context, job models.BackupJob, path string) error {
+	return requireSourcePath(ctx, job, path, false)
+}
+
+// RequireResticSourcePathAvailable is RequireSourcePathAvailable for a Restic
+// target, which also can't run when the source folder is a symbolic link.
+func RequireResticSourcePathAvailable(ctx context.Context, job models.BackupJob, path string) error {
+	return requireSourcePath(ctx, job, path, true)
+}
+
+func requireSourcePath(ctx context.Context, job models.BackupJob, path string, restic bool) error {
 	check := checkSourcePath(ctx, job, path)
+	if err := requireSource(ctx, check); err != nil {
+		return err
+	}
+	return linkedSourceError(check.FolderLink, restic)
+}
+
+// linkedSourceError says why a source folder of this link kind can't be backed
+// up, or returns nil when it can. restic is set when a Restic vault is
+// involved; Kopia alone stops only at a junction. The junction comes first, so
+// a job with both engines gets the one text that is right for both.
+// database.sourceObservationForEngine applies the same rule at admission.
+func linkedSourceError(link string, restic bool) error {
+	switch {
+	case link == storageidentity.FolderLinkJunction:
+		return ErrJunctionSource
+	case link == storageidentity.FolderLinkSymbolic && restic:
+		return ErrResticLinkedSource
+	default:
+		return nil
+	}
+}
+
+// RefuseLinkedSource returns ErrJunctionSource or ErrResticLinkedSource when
+// the location job's backups read (its alias when one is set) is a folder that
+// is itself a link the job's engines can't back up, and nil otherwise. It is
+// for saving: creating a job, adding a vault to one, Update job source, and
+// enabling a job again. The caller says whether a Restic vault is involved.
+//
+// Only a completed probe refuses. A source that is missing, denied or not
+// answering returns nil, because those callers already treat unavailable
+// storage in their own way (some of them deliberately accept it), and the
+// check before every run looks at the link again.
+//
+// A file source is never a link: binding refuses one, and the check before a
+// run treats a file that became a link as missing.
+func RefuseLinkedSource(ctx context.Context, job models.BackupJob, restic bool) error {
+	if job.IsFileSource() {
+		return nil
+	}
+	// An imported job that isn't bound yet can still hold its source as another
+	// computer spelled it, and the probe takes only normalized paths.
+	path, err := storageidentity.NormalizeConfiguredPath(SourceLocation(job))
+	if err != nil {
+		return nil
+	}
+	response, err := probe(ctx, path, storageidentity.ProbeSource, "")
+	if err != nil {
+		return nil
+	}
+	return linkedSourceError(response.FolderLink, restic)
+}
+
+func requireSource(ctx context.Context, check Check) error {
 	if check.canceled || errors.Is(ctx.Err(), context.Canceled) {
 		return context.Canceled
 	}
@@ -696,6 +778,36 @@ var (
 	// container. When an editor on the host saves by replacing the file, the
 	// mount keeps the old one, so backups would silently store stale data.
 	ErrSourceFileMountedAlone = errors.New("This file is mounted on its own (for example, as a single-file Docker bind mount). After the file is saved on the host, the mount can keep showing the old version, so Replicaro could back up outdated data. Mount the folder that holds the file instead, then choose the file inside that folder.")
+)
+
+// The two ways a folder source that is itself a link is refused
+// (linkedSourceError).
+//
+// Don't "fix" either by resolving the link and giving the engine the real
+// folder. The snapshot paths, and with them parent snapshot selection, File
+// History and restores, would change whenever the link is pointed somewhere
+// else.
+//
+// Like the two texts above, these are shown to users. The UI has its own
+// translated copies (ui.protect.resticLinkedSource and
+// ui.protect.junctionSource) for the refusals that answer a request; operation
+// results stay in English like the rest of the log.
+var (
+	// ErrResticLinkedSource: the folder is a symbolic link, on any system, and
+	// the vault is a Restic one. Restic never follows a link it is given as the
+	// backup source: it saves the link, reports success with 0 B, and the job's
+	// retention then counts that empty snapshot as the newest backup and deletes
+	// the good ones. A trailing slash doesn't change that. Kopia follows the
+	// link and saves the files, so a job with both engines keeps its Kopia
+	// backups and only its Restic targets fail.
+	ErrResticLinkedSource = errors.New("Restic can't back up a folder through a symbolic link. It would save only the link, not the files inside. Choose the real folder as the job source, or use a Kopia vault instead. An existing Restic vault can't be switched to Kopia, so you will need to create a new vault if you want to switch to Kopia.")
+	// ErrJunctionSource: the folder is a Windows junction or a volume mounted in
+	// a folder, whatever the vault's engine. Restic does the same as with a
+	// symbolic link, and Kopia fails with "unsupported source" (the reasons are
+	// at storageidentity.folderLinkKind). Kopia's failure would be visible
+	// anyway, but it doesn't say what is wrong with the folder or what to do. A
+	// folder below a junction works with both.
+	ErrJunctionSource = errors.New("Replicaro can't back up a folder through a junction or a drive mounted in a folder. Restic would save only the link, not the files inside, and Kopia can't read the folder. Choose the real folder or drive as the job source.")
 )
 
 // SourceRefusal returns ErrSourceNotFileOrFolder or ErrSourceFileMountedAlone

@@ -31,27 +31,33 @@ func RequiredMetadataBucketCount(snapshots []models.Snapshot, current int64) int
 	return largest / 100
 }
 
-// Division avoids overflow at either multiplication boundary, including native
-// counts near MaxInt64. Equality intentionally triggers a resize.
+// MetadataBucketResizeRequired reports whether the count for new lists should
+// change: when the required count is at least double, or at most half, the
+// current one. Division avoids overflow at either multiplication boundary,
+// including native counts near MaxInt64; equality at either boundary counts.
 func MetadataBucketResizeRequired(current, required int64) bool {
 	return current >= 100 && required >= 100 && (required/2 >= current || required <= current/2)
 }
 
-func MetadataBucketCount(ctx context.Context, db *sql.DB, repositoryID string) (int64, error) {
+// MetadataBucketCount is the count the vault's next new block list is grouped
+// by. Lists already written keep the count stored on their entry set.
+func MetadataBucketCount(ctx context.Context, db *sql.DB, repositoryID string) (_ int64, err error) {
 	handle, _, release, err := metadataCacheReader(ctx, db, repositoryID)
 	if err != nil {
 		return 0, err
 	}
+	defer func() { err = handle.settle(err) }()
 	defer release()
 	var count int64
 	err = handle.readers.QueryRowContext(ctx, `SELECT bucket_count FROM metadata_cache_state WHERE repository_database_id=1`).Scan(&count)
 	return count, err
 }
 
-// InitializeMetadataBucketCount selects the fresh cache layout under the existing
-// metadata admission. An interrupted first pass may already contain complete sets;
-// those require repartitioning even when last_reconciled is still empty.
-func InitializeMetadataBucketCount(ctx context.Context, db *sql.DB, repositoryID string, count int64) (bool, error) {
+// SetMetadataBucketCount sets the count new block lists are grouped by and
+// reports whether it changed. Existing lists aren't touched: each keeps the
+// count stamped on its entry set, so this is safe at any time, whatever the
+// cache already holds.
+func SetMetadataBucketCount(ctx context.Context, db *sql.DB, repositoryID string, count int64) (_ bool, err error) {
 	if count < 100 {
 		return false, fmt.Errorf("invalid metadata bucket count")
 	}
@@ -59,32 +65,23 @@ func InitializeMetadataBucketCount(ctx context.Context, db *sql.DB, repositoryID
 	if err != nil {
 		return false, err
 	}
-	tx, err := handle.writer.BeginTx(ctx, nil)
-	if err != nil {
-		return false, err
-	}
-	defer func() { _ = tx.Rollback() }()
-	// Test eligibility and change the count in the same writer transaction, so
-	// no content writer can publish membership using the previous partition.
-	result, err := tx.ExecContext(ctx, `UPDATE metadata_cache_state SET bucket_count=?
-		WHERE repository_database_id=1 AND last_reconciled=''
-		AND NOT EXISTS (SELECT 1 FROM metadata_cache_entry_sets)
-		AND NOT EXISTS (SELECT 1 FROM metadata_cache_block_list_items)
-		AND NOT EXISTS (SELECT 1 FROM metadata_cache_block_entries)`, count)
+	defer func() { err = handle.settle(err) }()
+	result, err := handle.writer.ExecContext(ctx, `UPDATE metadata_cache_state SET bucket_count=?
+		WHERE repository_database_id=1 AND bucket_count<>?`, count, count)
 	if err != nil {
 		return false, err
 	}
 	changed, err := result.RowsAffected()
-	if err != nil {
-		return false, err
-	}
-	return changed == 1, tx.Commit()
+	return changed == 1, err
 }
 
 type metadataBlockMember struct{ file, version int64 }
 
-// Resolve file/version identities first. Bucket membership is stable for a
-// vault's current count, so a changed version replaces only its bucket block.
+// Resolve file/version identities first. The list is grouped by the vault's
+// current count for new lists, read in this transaction, and that same count
+// is stamped on the entry set together with its block list, so readers always
+// find each file in the bucket it was written to. Within one count, bucket
+// membership is stable, so a changed version replaces only its bucket block.
 // Digest matches are confirmed against the complete ordered member pairs: a
 // collision can never merge unrelated native addresses or versions. The pairs
 // remain stored only once, rather than duplicated in a fingerprint blob/index.
@@ -177,7 +174,7 @@ func internMetadataBlocksTx(ctx context.Context, tx *sql.Tx, entrySetID int64) e
 	} else if err != nil {
 		return err
 	}
-	result, err := tx.ExecContext(ctx, `UPDATE metadata_cache_entry_sets SET block_list_id=? WHERE entry_set_id=?`, listID, entrySetID)
+	result, err := tx.ExecContext(ctx, `UPDATE metadata_cache_entry_sets SET block_list_id=?,bucket_count=? WHERE entry_set_id=?`, listID, count, entrySetID)
 	if err != nil {
 		return err
 	}

@@ -108,15 +108,43 @@ type Snapshot struct {
 }
 
 // ClassifySnapshotPresentation is the only place that decides how a snapshot
-// is shown. A valid marker for another profile hides it; any other marker that
-// isn't a valid match for a known job shows it as unmanaged. Showing a
-// snapshot as managed never decides which snapshots native retention covers.
-func ClassifySnapshotPresentation(snapshot Snapshot, profileUUID string, knownJobs map[string]bool) SnapshotPresentation {
+// is shown. A valid marker for another profile hides it, unless the snapshot is
+// older than the vault's recovery profile; any other marker that isn't a valid
+// match for a known job shows it as unmanaged. Showing a snapshot as managed
+// never decides which snapshots native retention covers.
+//
+// Other profiles' snapshots are hidden because they belong to other computers
+// that still use the vault. After the vault's "replicaro" folder was lost and
+// the vault was imported, none of the profiles that made the earlier snapshots
+// exist anymore: the import made a new one, and hiding those snapshots would
+// leave them in the vault with no way to browse, restore or delete them. Such
+// snapshots are recognized by their age. repo.CreatedAt is the creation date of
+// the vault's root recovery profile: creating or importing a vault gives the
+// root that date, and connecting to an existing root copies it from there.
+//
+//   - In a vault that was never imported, the root is dated before the native
+//     repository is created, so no backup is older and nothing is shown that
+//     was hidden before. The same goes for every computer that joins or takes
+//     over a profile, because it gets the root's own date. A recovery that has
+//     to make a new root must therefore keep the saved date.
+//   - The date says all that is needed, so nothing marks a vault as imported.
+//     Vaults imported before this rule existed show their earlier snapshots
+//     after the next refresh, which lists every snapshot and classifies it again.
+//   - The two dates can come from different computers. A clock that is far off
+//     can show or hide a snapshot wrongly. That affects the listing only, and is
+//     accepted.
+//
+// Without both dates the snapshot stays hidden.
+func ClassifySnapshotPresentation(snapshot Snapshot, repo Repository, knownJobs map[string]bool) SnapshotPresentation {
 	marker := snapshot.OwnershipMarker
 	if marker.Status != SnapshotOwnershipValid {
 		return SnapshotPresentationUnmanaged
 	}
-	if marker.ProfileID != profileUUID {
+	if marker.ProfileID != repo.ProfileUUID {
+		taken, err := time.Parse(time.RFC3339Nano, snapshot.Timestamp)
+		if err == nil && !taken.IsZero() && taken.Before(repo.CreatedAt) {
+			return SnapshotPresentationUnmanaged
+		}
 		return SnapshotPresentationHidden
 	}
 	if !knownJobs[marker.JobID] {
@@ -125,8 +153,8 @@ func ClassifySnapshotPresentation(snapshot Snapshot, profileUUID string, knownJo
 	return SnapshotPresentationManaged
 }
 
-func PresentSnapshot(snapshot Snapshot, profileUUID string, knownJobs map[string]bool) Snapshot {
-	snapshot.Presentation = ClassifySnapshotPresentation(snapshot, profileUUID, knownJobs)
+func PresentSnapshot(snapshot Snapshot, repo Repository, knownJobs map[string]bool) Snapshot {
+	snapshot.Presentation = ClassifySnapshotPresentation(snapshot, repo, knownJobs)
 	if snapshot.Presentation == SnapshotPresentationManaged {
 		snapshot.ManagedJobID = snapshot.OwnershipMarker.JobID
 	} else {

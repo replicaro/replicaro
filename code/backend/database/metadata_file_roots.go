@@ -25,9 +25,10 @@ import (
 // (C:\Users\me\report.txt, \\server\share\report.txt), where either slash
 // separates.
 //
-// This name is for matching and display only. Restores never use it to address
-// anything: Restic splits its own archive tree path, and Kopia restores under
-// the name its fresh root entry reports.
+// A restored version also gets this name in its destination (Kopia, made valid
+// for the operating system), and the request's naming check compares it. It is
+// never used to address anything in a backup: Restic splits its own archive
+// tree path, and Kopia restores the snapshot by its manifest ID.
 func MetadataFileRootName(root string) string {
 	separators := `/\`
 	if strings.HasPrefix(root, "/") {
@@ -136,11 +137,12 @@ func markMetadataFileRootSourcesTx(ctx context.Context, tx *sql.Tx, repositoryDa
 // source holds a single file. It reads the cache without the readiness gate:
 // the history request that follows applies the gate and checks this again in
 // its own read.
-func MetadataSourceHoldsFileVersionForAuthority(ctx context.Context, db *sql.DB, authority MetadataReadAuthority, source string) (bool, error) {
+func MetadataSourceHoldsFileVersionForAuthority(ctx context.Context, db *sql.DB, authority MetadataReadAuthority, source string) (_ bool, err error) {
 	handle, _, release, err := metadataCacheReaderForAuthority(ctx, db, authority)
 	if err != nil {
 		return false, err
 	}
+	defer func() { err = handle.settle(err) }()
 	defer release()
 	tx, err := handle.readers.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -166,11 +168,10 @@ const metadataSnapshotFileRootsSQL = `SELECT s.snapshot_id,r.path,r.native_user,
 	FROM metadata_cache_snapshots s
 	JOIN metadata_cache_entry_sets setrow ON setrow.entry_set_id=s.entry_set_id
 	JOIN metadata_cache_snapshot_roots r ON r.repository_database_id=s.repository_database_id AND r.snapshot_id=s.snapshot_id
-	JOIN metadata_cache_state state ON state.repository_database_id=s.repository_database_id
 	CROSS JOIN metadata_cache_files f ON f.repository_database_id=s.repository_database_id AND f.root=r.normalized_root
 		AND f.parent_path='' AND f.name=''
 		AND EXISTS(SELECT 1 FROM metadata_cache_file_versions fv WHERE fv.file_id=f.file_id AND fv.is_dir=0)
-	CROSS JOIN metadata_cache_block_list_items l ON l.block_list_id=setrow.block_list_id AND l.bucket=f.file_id % state.bucket_count
+	CROSS JOIN metadata_cache_block_list_items l ON l.block_list_id=setrow.block_list_id AND l.bucket=f.file_id % setrow.bucket_count
 	CROSS JOIN metadata_cache_block_entries e ON e.block_id=l.block_id AND e.file_id=f.file_id
 	JOIN metadata_cache_file_versions v ON v.file_id=f.file_id AND v.file_version_id=e.file_version_id AND v.is_dir=0
 	WHERE s.repository_database_id=? AND s.status='ready'`
@@ -180,7 +181,7 @@ const metadataSnapshotFileRootsSQL = `SELECT s.snapshot_id,r.path,r.native_user,
 // snapshotIDs limits the lookup; nil reads every ready snapshot. Snapshots that
 // aren't ready yet are absent, so callers treat "absent" as "not known to be a
 // file" and keep any server-side refusal of their own.
-func MetadataSnapshotFileRootsForAuthority(ctx context.Context, db *sql.DB, authority MetadataReadAuthority, snapshotIDs []string) (map[string]map[string]models.SnapshotSourceRoot, error) {
+func MetadataSnapshotFileRootsForAuthority(ctx context.Context, db *sql.DB, authority MetadataReadAuthority, snapshotIDs []string) (_ map[string]map[string]models.SnapshotSourceRoot, err error) {
 	if snapshotIDs != nil && len(snapshotIDs) == 0 {
 		return map[string]map[string]models.SnapshotSourceRoot{}, nil
 	}
@@ -188,6 +189,7 @@ func MetadataSnapshotFileRootsForAuthority(ctx context.Context, db *sql.DB, auth
 	if err != nil {
 		return nil, err
 	}
+	defer func() { err = handle.settle(err) }()
 	defer release()
 	tx, err := handle.readers.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {

@@ -364,6 +364,12 @@ func handleJobSourceUpdate(db *sql.DB) http.HandlerFunc {
 			writeError(w, http.StatusConflict, err)
 			return
 		}
+		// Before the folder check, because its warning can be overridden and this
+		// can't: the job's engines can't back up what is behind the link.
+		if err := storageavailability.RefuseLinkedSource(r.Context(), bound, jobHasResticVault(job)); err != nil {
+			writeLinkedSource(w, err)
+			return
+		}
 		if !req.Confirmed {
 			var check *jobSourceFolderCheck
 			var checkErr error

@@ -1500,6 +1500,24 @@ func defaultExecutorContext(ctx context.Context, db *sql.DB, job models.BackupJo
 				db, sourceReason != "", job.Name, repo.Name)},
 		})
 	}
+	var linkedSource error
+	switch sourceReason {
+	case database.AvailabilityReasonResticLinkedSource:
+		// Only this Restic target fails; a Kopia target of the same job runs.
+		linkedSource = storageavailability.ErrResticLinkedSource
+	case database.AvailabilityReasonJunctionSource:
+		// Every target of the job fails, whatever its engine.
+		linkedSource = storageavailability.ErrJunctionSource
+	}
+	if linkedSource != nil {
+		// Stopping here, before hooks, matters as much as stopping before the
+		// engine: a before script that stops a service would otherwise run
+		// without the after script that starts it again.
+		return failAdmission(&engines.RequestedOperationFailure{
+			Engine: repo.Engine, Status: engines.RequestedOperationNotStarted,
+			PreparationError: linkedSource,
+		})
+	}
 	if reason := sourceReason; reason != "" {
 		// The shared preliminary source check already failed. Record it as a normal
 		// failed operation before destination admission, hooks, or any native
@@ -1587,6 +1605,10 @@ func defaultExecutorContext(ctx context.Context, db *sql.DB, job models.BackupJo
 		return errors.Join(cause, stepErr, acknowledgeNoStart(reason))
 	}
 
+	requireSourcePath := storageavailability.RequireSourcePathAvailable
+	if repo.Engine == engines.ResticID {
+		requireSourcePath = storageavailability.RequireResticSourcePathAvailable
+	}
 	sourcePath, _ := ctx.Value(frozenSourcePathContextKey{}).(string)
 	if sourcePath == "" {
 		// Only direct executor calls arrive without a frozen location (queued
@@ -1596,7 +1618,7 @@ func defaultExecutorContext(ctx context.Context, db *sql.DB, job models.BackupJo
 		// when set, otherwise the immutable source, and it gets the same
 		// run/pause/error decision before any native child is prepared.
 		sourcePath = storageavailability.SourceLocation(job)
-		if err := storageavailability.RequireSourcePathAvailable(ctx, job, sourcePath); err != nil {
+		if err := requireSourcePath(ctx, job, sourcePath); err != nil {
 			closeCancelGateFromContext(ctx)
 			return "", finishNoLaunch("source check failed before native backup launch", err)
 		}
@@ -1618,7 +1640,7 @@ func defaultExecutorContext(ctx context.Context, db *sql.DB, job models.BackupJo
 		if err := assertVaultWriter(checkContext, repo); err != nil {
 			return err
 		}
-		return storageavailability.RequireSourcePathAvailable(checkContext, job, sourcePath)
+		return requireSourcePath(checkContext, job, sourcePath)
 	})
 	// Storage and writer checks run first; cancellation is the final admission
 	// decision so no requested child starts after a cancel request wins.
@@ -1630,7 +1652,7 @@ func defaultExecutorContext(ctx context.Context, db *sql.DB, job models.BackupJo
 		Excludes: strings.Split(job.Excludes, "\n"), LogicalSource: job.Source,
 		Settings: job.EngineSettings[repo.Engine], FullSourceRead: fullSourceRead,
 		SkipNoBackupFolders: job.SkipNoBackupFolders, SkipCacheDirFolders: job.SkipsCacheDirFolders(),
-		SkipMarkerFileName: job.SkipMarkerFileName,
+		SkipMarkerFileName: job.SkipMarkerFileName, SkipCloudOnlyFiles: job.SkipCloudOnlyFiles,
 	})
 	// Checked before later stage errors are joined into backupErr.
 	partialSnapshotSaved := snapshot.ID != "" && engines.IsBackupSourceReadFailure(backupErr)
@@ -1708,9 +1730,6 @@ func defaultExecutorContext(ctx context.Context, db *sql.DB, job models.BackupJo
 	backupSucceeded := backupStatus == engines.RequestedOperationSucceeded
 	var retentionErr error
 	var retentionOutput string
-	// Kopia may apply retention inside any started snapshot-create command.
-	// Restic needs its separate requested command to have reached native work.
-	retentionApplied := repo.Engine == engines.KopiaID && job.Retention > 0 && backupStartedNative
 	if activeResticRetention {
 		switch {
 		case !backupSucceeded:
@@ -1741,7 +1760,6 @@ func defaultExecutorContext(ctx context.Context, db *sql.DB, job models.BackupJo
 				})
 			status, retentionProcessStarted, retentionPreparationErr, retentionNativeErr, _, resultKnown :=
 				engines.RequestedOperationOutcome(retentionErr)
-			retentionApplied = retentionProcessStarted || !resultKnown
 			retentionStepStatus := "succeeded"
 			retentionStepOutput := retentionOutput
 			if resultKnown {
@@ -1808,7 +1826,7 @@ func defaultExecutorContext(ctx context.Context, db *sql.DB, job models.BackupJo
 		// Reconciliation is needed because native backup started, whether or not
 		// its diagnostic step row can be opened. Submit it independently so a
 		// failure to log the step cannot silently skip cache repair.
-		queued := scheduleRepositorySync(db, repo, snapshot.ID, retentionApplied)
+		queued := scheduleRepositorySync(db, repo)
 		if cacheStepErr == nil {
 			if queued {
 				cacheStepErr = finishStep(ctx, db, "metadata_cache", "succeeded",

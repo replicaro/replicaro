@@ -429,9 +429,10 @@ func ForgetKopiaCachedFormat(repo models.Repository) error {
 }
 
 // Exit codes pinned Restic 0.20.0 documents for every repository command:
-// 11 when it could not lock the repository, 12 when the password opens no
-// key.
+// 10 when there is no repository at the location, 11 when it could not lock
+// the repository, 12 when the password opens no key.
 const (
+	ResticExitNoRepository  = 10
 	ResticExitLocked        = 11
 	ResticExitWrongPassword = 12
 )

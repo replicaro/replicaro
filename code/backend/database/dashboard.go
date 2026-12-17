@@ -153,6 +153,19 @@ func (query dashboardSearchQuery) matchesStuckKopiaPolicy(db queryer, policy Stu
 	return matches, err
 }
 
+// matchesMetadataCacheIssue reports whether a vault's unusable File History
+// cache matches the search. Like a stuck Kopia policy it is a current
+// condition, not a stored row; its title is the vault's name, matched with the
+// same SQL expression as the stored rows.
+func (query dashboardSearchQuery) matchesMetadataCacheIssue(db queryer, issue MetadataCacheIssue) (bool, error) {
+	if query.active == 0 {
+		return true, nil
+	}
+	var matches bool
+	err := db.QueryRow(`SELECT replicaro_search_fold(?) LIKE ? ESCAPE char(92)`, issue.Name, query.pattern).Scan(&matches)
+	return matches, err
+}
+
 func GetDashboardStats(db *sql.DB) (models.DashboardStats, error) {
 	stats := models.DashboardStats{}
 	tx, err := db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
@@ -220,6 +233,16 @@ func GetDashboardStats(db *sql.DB) (models.DashboardStats, error) {
 	for _, policy := range stuck {
 		if issueNewSince(policy.StuckAt, reviewedAt) {
 			stats.FailedRuns++
+		}
+	}
+	cacheIssues, err := MetadataCacheIssues(db, tx)
+	if err != nil {
+		return stats, err
+	}
+	for _, issue := range cacheIssues {
+		if issueNewSince(issue.Since, reviewedAt) {
+			stats.FailedRuns++
+			stats.WarningRuns++
 		}
 	}
 
@@ -306,6 +329,22 @@ func SearchDashboardIssues(db *sql.DB, search DashboardSearch, limit int, cursor
 				Kind: models.DashboardIssueKopiaPolicyStuck, IsNew: issueNewSince(policy.StuckAt, reviewedAt),
 				Severity: "error", Title: policy.Name,
 			})
+		}
+		// A File History cache that can't be used is a current condition
+		// too. It comes only from what this process already noted while
+		// opening and reading caches; the dashboard never opens one.
+		cacheIssues, err := MetadataCacheIssues(db, db)
+		if err != nil {
+			return models.DashboardIssues{}, err
+		}
+		for _, issue := range cacheIssues {
+			matches, err := searchQuery.matchesMetadataCacheIssue(db, issue)
+			if err != nil {
+				return models.DashboardIssues{}, err
+			}
+			if matches {
+				current = append(current, metadataCacheDashboardIssue(issue, reviewedAt))
+			}
 		}
 	}
 
